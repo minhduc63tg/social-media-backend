@@ -7,7 +7,7 @@ import { Conversation } from "./conversation.entity";
 import { Message } from "../message/message.entity";
 import { UserService } from "../user/user.service";
 import { FriendshipService } from "../friendship/friendship.service";
-import { emitToConversation, emitToUser, getChatUserLastActiveAt, isChatUserOnline } from "../../common/socket/chat-socket";
+import { emitToConversation, emitToUser, getChatUserLastActiveAt, invalidateConversationMembership, isChatUserOnline, removeFromConversationRoom } from "../../common/socket/chat-socket";
 
 @Injectable()
 export class ConversationService {
@@ -695,6 +695,7 @@ export class ConversationService {
 			},
 		];
 		await this.conversationRepository.save(conversation);
+		invalidateConversationMembership(conversationId);
 		emitToConversation(conversationId, 'conversation:members', { conversationId, action: 'added', userId, conversation: this.mapConversation(conversation, actorId) });
 		return { message: 'Đã thêm thành viên' };
 	}
@@ -729,6 +730,7 @@ export class ConversationService {
 		conversation.members = (conversation.members || []).filter((item: any) => item.userId !== targetUserId);
 		await this.conversationRepository.save(conversation);
 		emitToConversation(conversationId, 'conversation:members', { conversationId, action: 'removed', userId: targetUserId });
+		removeFromConversationRoom(conversationId, targetUserId);
 		return { message: 'Đã xóa thành viên' };
 	}
 
@@ -767,12 +769,14 @@ export class ConversationService {
 
 			await this.conversationRepository.save(conversation);
 			emitToConversation(conversationId, 'conversation:members', { conversationId, action: 'left', userId: actorId });
+			removeFromConversationRoom(conversationId, actorId);
 			return { message: 'Bạn đã rời nhóm. Quyền trưởng nhóm đã được tự động chuyển.' };
 		}
 
 		conversation.members = (conversation.members || []).filter((item: any) => Number(item.userId) !== Number(actorId));
 		await this.conversationRepository.save(conversation);
 		emitToConversation(conversationId, 'conversation:members', { conversationId, action: 'left', userId: actorId });
+		removeFromConversationRoom(conversationId, actorId);
 		return { message: 'Bạn đã rời nhóm chat' };
 	}
 
@@ -864,6 +868,7 @@ export class ConversationService {
 		}
 
 		await this.conversationRepository.delete({ _id: new ObjectId(conversationId) as any });
+		removeFromConversationRoom(conversationId);
 		return { message: 'Đã giải tán nhóm chat' };
 	}
 

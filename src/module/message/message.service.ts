@@ -13,6 +13,7 @@ import { UserStatus } from "../../common/enum/user-status.enum";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { emitToConversation } from "../../common/socket/chat-socket";
+import { isUploadKeyUnder, resolveLocalUploadPath, toUploadKey } from "../../common/storage/media-path";
 
 @Injectable()
 export class MessageService {
@@ -236,27 +237,31 @@ export class MessageService {
 		return null;
 	}
 
-	private async deleteMediaUrl(fileUrl: string | null | undefined, ignoreMessageId?: string) {
-		if (!fileUrl) return;
+	/**
+	 * Chỉ xóa file thuộc thư mục của chính hội thoại chứa tin nhắn (`uploads/messages/{conversationId}/`)
+	 * và không còn tin nào khác (ví dụ tin chuyển tiếp) dùng chung.
+	 */
+	private async deleteMediaUrl(fileUrl: string | null | undefined, conversationId: string, ignoreMessageId?: string) {
+		if (!fileUrl || !conversationId) return;
+		const s3Key = this.extractS3Key(fileUrl);
+		const key = toUploadKey(fileUrl, s3Key);
+		if (!isUploadKeyUnder(key, `uploads/messages/${conversationId}/`)) return;
+
 		const sharedRows = await this.messageRepository.find({ where: { mediaUrl: fileUrl } as any });
 		const isStillReferenced = (sharedRows as any[]).some((item) =>
 			String(item._id) !== String(ignoreMessageId || "") && !item.isRecalled,
 		);
 		if (isStillReferenced) return;
 
-		const key = this.extractS3Key(fileUrl);
 		const { bucket } = this.getS3Config();
-		if (key && bucket) {
-			await this.getS3Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+		if (s3Key && bucket) {
+			await this.getS3Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key! }));
 			return;
 		}
 
-		if (fileUrl.startsWith("/uploads/")) {
-			const resolved = path.resolve(process.cwd(), fileUrl.replace(/^\/+/, ""));
-			const uploadsRoot = path.resolve(process.cwd(), "uploads");
-			if (resolved.startsWith(uploadsRoot)) {
-				await fs.unlink(resolved).catch(() => undefined);
-			}
+		const resolved = resolveLocalUploadPath(key!);
+		if (resolved) {
+			await fs.unlink(resolved).catch(() => undefined);
 		}
 	}
 
@@ -452,7 +457,7 @@ export class MessageService {
 		message.isRecalled = true;
 		message.updatedAt = new Date();
 		const saved = await this.messageRepository.save(message);
-		await this.deleteMediaUrl(recalledMediaUrl, String(saved._id));
+		await this.deleteMediaUrl(recalledMediaUrl, String(message.conversationId), String(saved._id));
 		const payload = this.mapMessage(saved, actorId, conversation);
 
 		// Auto-unpin nếu tin nhắn đang được ghim
@@ -674,8 +679,21 @@ export class MessageService {
 		return { message: "Đã bỏ ghim tin nhắn" };
 	}
 
-	async getMessageUploadUrl(_actorId: number, _conversationId: string, body: any) {
-		const conversationId = String(_conversationId || "general");
+	private static readonly MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+
+	/** Kiểm tra conversationId hợp lệ + người gọi là thành viên trước khi cho upload. */
+	private async assertCanUpload(actorId: number, conversationId: string) {
+		const id = String(conversationId || "").trim();
+		if (!ObjectId.isValid(id) || String(new ObjectId(id)) !== id.toLowerCase()) {
+			throw new BadRequestException("Mã hội thoại không hợp lệ");
+		}
+		await this.assertCanSendMessage(actorId);
+		await this.conversationService.ensureMembership(id, actorId);
+		return String(new ObjectId(id));
+	}
+
+	async getMessageUploadUrl(actorId: number, rawConversationId: string, body: any) {
+		const conversationId = await this.assertCanUpload(actorId, rawConversationId);
 		const fileName = this.sanitizeFileName(body?.fileName || `file-${Date.now()}`);
 		const outputName = `${Date.now()}-${fileName}`;
 		const { bucket } = this.getS3Config();
@@ -702,12 +720,18 @@ export class MessageService {
 		};
 	}
 
-	async uploadMessageBase64(_actorId: number, _conversationId: string, body: any) {
-		const conversationId = String(_conversationId || "general");
+	async uploadMessageBase64(actorId: number, rawConversationId: string, body: any) {
+		const conversationId = await this.assertCanUpload(actorId, rawConversationId);
 		const fileName = this.sanitizeFileName(body?.fileName || `file-${Date.now()}.bin`);
 		const outputName = `${Date.now()}-${fileName}`;
 		const base64 = String(body?.base64Data || "").replace(/^data:[^;]+;base64,/, "");
 		const buffer = Buffer.from(base64, "base64");
+		if (!buffer.length) {
+			throw new BadRequestException("Thiếu dữ liệu tệp");
+		}
+		if (buffer.length > MessageService.MAX_UPLOAD_BYTES) {
+			throw new BadRequestException("Tệp vượt quá giới hạn 15MB");
+		}
 		const contentType = body?.contentType || "application/octet-stream";
 		const { bucket } = this.getS3Config();
 

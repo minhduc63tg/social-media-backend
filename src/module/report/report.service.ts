@@ -12,7 +12,7 @@ import { UserRole } from "../../common/enum/user-role.enum";
 import { UserStatus } from "../../common/enum/user-status.enum";
 import { AuditLog } from "../audit-log/audit-log.entity";
 import { Notification } from "../notification/notification.entity";
-import { clearChatUserRevocation, emitSocialEvent, emitToUser, revokeChatUserSessions } from "../../common/socket/chat-socket";
+import { clearChatUserRevocation, emitPostEvent, emitToStaff, emitToUser, revokeChatUserSessions } from "../../common/socket/chat-socket";
 import { SystemSettingService } from "../system-setting/system-setting.service";
 
 function toClientUser(user: any) {
@@ -114,8 +114,9 @@ export class ReportService {
 			action,
 			updatedAt: new Date().toISOString(),
 		};
-		emitSocialEvent('user:updated', payload);
-		emitSocialEvent('user:moderation-updated', payload);
+		// Payload có email/SĐT → chỉ gửi cho staff và chính người dùng đó.
+		emitToStaff('user:updated', payload);
+		emitToStaff('user:moderation-updated', payload);
 		if (payload.userId) emitToUser(payload.userId, 'user:updated', payload);
 	}
 
@@ -240,11 +241,11 @@ export class ReportService {
 				userId: actorId,
 			}),
 		);
-		emitSocialEvent('report:created', { report, actorId });
-		emitSocialEvent('report:queueUpdated', { report, actorId });
+		emitToStaff('report:created', { report, actorId });
+		emitToStaff('report:queueUpdated', { report, actorId });
 		const { settings } = await this.systemSettingService.getAdminSettings();
 		if (settings.notify) {
-			emitSocialEvent('report:priorityCreated', { report, actorId });
+			emitToStaff('report:priorityCreated', { report, actorId });
 		}
 
 		return {
@@ -300,13 +301,13 @@ export class ReportService {
 		await this.audit(actor, 'Cập nhật trạng thái báo cáo', 'REPORT', reportId, report.resolutionNote);
 
 		if (report.status === ReportStatus.IN_REVIEW) {
-			emitSocialEvent('report:reviewing', { report, actorId: actor?.id || null });
+			emitToStaff('report:reviewing', { report, actorId: actor?.id || null });
 		}
 		if (report.status === ReportStatus.RESOLVED) {
-			emitSocialEvent('report:resolved', { report, actorId: actor?.id || null });
+			emitToStaff('report:resolved', { report, actorId: actor?.id || null });
 		}
-		emitSocialEvent('report:queueUpdated', { report, actorId: actor?.id || null });
-		emitSocialEvent('report:updated', { report, actorId: actor?.id || null });
+		emitToStaff('report:queueUpdated', { report, actorId: actor?.id || null });
+		emitToStaff('report:updated', { report, actorId: actor?.id || null });
 		return { message: 'Đã cập nhật trạng thái báo cáo', report };
 	}
 
@@ -327,7 +328,7 @@ export class ReportService {
 		(post as any).updatedAt = new Date();
 		await this.postRepository.save(post);
 		const author = await this.userRepository.findOne({ where: { userId: Number((post as any).authorId || 0) } });
-		emitSocialEvent('post:updated', {
+		emitPostEvent('post:updated', post as any, {
 			post: {
 				id: String((post as any)._id || postId),
 				authorId: (post as any).authorId,
@@ -530,8 +531,8 @@ export class ReportService {
 		await this.reportRepository.save(report);
 		await this.audit(actor, 'Phân công báo cáo', 'REPORT', reportId, `Giao cho #${report.assignedTo}`);
 		const [enriched] = await this.enrichReports([report]);
-		emitSocialEvent('report:queueUpdated', { report: enriched, actorId: actor?.id || null });
-		emitSocialEvent('report:updated', { report: enriched, actorId: actor?.id || null });
+		emitToStaff('report:queueUpdated', { report: enriched, actorId: actor?.id || null });
+		emitToStaff('report:updated', { report: enriched, actorId: actor?.id || null });
 		if (report.assignedTo) {
 			emitToUser(report.assignedTo, 'report:assigned', { report: enriched });
 		}

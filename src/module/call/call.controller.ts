@@ -19,7 +19,7 @@ export class CallController {
 	}
 
 	@Get('conversations/:id/calls')
-	listConversationCalls(@Param('id') id: string, @Query('limit') limit?: string) {
-		return this.callService.listByConversation(id, Number(limit || 50));
+	listConversationCalls(@CurrentUser() user: any, @Param('id') id: string, @Query('limit') limit?: string) {
+		return this.callService.listByConversation(user.id, id, Number(limit || 50));
 	}
 }

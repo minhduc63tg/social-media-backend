@@ -1,4 +1,5 @@
-import { Injectable, InternalServerErrorException } from "@nestjs/common";
+import { BadRequestException, Injectable, InternalServerErrorException } from "@nestjs/common";
+import { ObjectId } from "mongodb";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { CallLog, CallMode, CallStatus, CallType } from "./call-log.entity";
@@ -140,7 +141,32 @@ export class CallService {
 		emitToConversation(conversationId, 'message:new', payload);
 	}
 
-	async recordCall(reporterId: number, input: RecordCallInput) {
+	private assertConversationId(conversationId: string) {
+		const id = String(conversationId || "").trim();
+		if (!ObjectId.isValid(id) || String(new ObjectId(id)) !== id.toLowerCase()) {
+			throw new BadRequestException("Mã hội thoại không hợp lệ");
+		}
+		return String(new ObjectId(id));
+	}
+
+	async recordCall(reporterId: number, rawInput: RecordCallInput) {
+		// Chỉ thành viên mới được ghi lịch sử; người khởi tạo luôn là người gọi API,
+		// danh sách người tham gia chỉ gồm thành viên hội thoại.
+		const conversationId = this.assertConversationId(rawInput?.conversationId);
+		const conversation = await this.conversationService.ensureMembership(conversationId, reporterId);
+		const memberIds = new Set<number>((conversation.members || []).map((m: any) => Number(m.userId)));
+		const input: RecordCallInput = {
+			...rawInput,
+			conversationId,
+			initiatorId: Number(reporterId),
+			participantIds: (Array.isArray(rawInput?.participantIds) ? rawInput.participantIds : [])
+				.map((id) => Number(id))
+				.filter((id) => memberIds.has(id)),
+			participantStatuses: Array.isArray(rawInput?.participantStatuses)
+				? rawInput.participantStatuses.filter((item) => memberIds.has(Number(item?.userId)))
+				: undefined,
+		};
+		if (!input.participantIds.includes(input.initiatorId)) input.participantIds.unshift(input.initiatorId);
 		try {
 			const startedAt = toDate(input.startedAt) || new Date();
 			const answeredAt = toDate(input.answeredAt);
@@ -244,7 +270,9 @@ export class CallService {
 		}
 	}
 
-	async listByConversation(conversationId: string, limit = 50) {
+	async listByConversation(actorId: number, rawConversationId: string, limit = 50) {
+		const conversationId = this.assertConversationId(rawConversationId);
+		await this.conversationService.ensureMembership(conversationId, actorId);
 		try {
 			const safeLimit = Math.min(Math.max(Number(limit || 50), 1), 200);
 			const rows = (await this.callRepository.find({ where: { conversationId: String(conversationId) } as any })) as any[];

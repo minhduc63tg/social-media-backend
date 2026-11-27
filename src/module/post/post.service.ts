@@ -6,13 +6,13 @@ import { InjectRepository } from "@nestjs/typeorm";
 import * as fs from "fs";
 import * as path from "path";
 
-import { CreatePostDto } from "./dto/create-post.dto";
 import { Post } from "./post.entity";
 import { User } from "../user/user.entity";
 import { Comment } from "../comment/comment.entity";
 import { SavedPost } from "./saved-post.entity";
 import { NotificationService } from "../notification/notification.service";
-import { emitSocialEvent } from "../../common/socket/chat-socket";
+import { emitPostEvent, emitSocialEvent } from "../../common/socket/chat-socket";
+import { isUploadKeyUnder, resolveLocalUploadPath, toUploadKey } from "../../common/storage/media-path";
 
 type AdminPostQuery = {
     q?: string;
@@ -89,22 +89,32 @@ export class PostService {
         return null;
     }
 
-    private async deleteMediaUrl(fileUrl: string | null | undefined) {
-        if (!fileUrl) return;
+    /**
+     * Chỉ xóa file nằm trong thư mục của chính tác giả (`uploads/posts/{ownerId}/`)
+     * và không còn bài nào khác (ví dụ bài share) dùng chung.
+     */
+    private async deleteMediaUrl(fileUrl: string | null | undefined, ownerId: number, ignorePostId?: string) {
+        if (!fileUrl || !ownerId) return;
 
-        const key = this.extractS3Key(fileUrl);
+        const s3Key = this.extractS3Key(fileUrl);
+        const key = toUploadKey(fileUrl, s3Key);
+        if (!isUploadKeyUnder(key, `uploads/posts/${Number(ownerId)}/`)) return;
+
+        const sharedRows = await this.postsRepository.find({ where: { mediaUrl: fileUrl } as any });
+        const stillReferenced = (sharedRows as any[]).some(
+            (item) => String(item._id) !== String(ignorePostId || '') && item.status !== 'deleted',
+        );
+        if (stillReferenced) return;
+
         const { bucket } = this.getS3Config();
-        if (key && bucket) {
-            await this.getS3Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+        if (s3Key && bucket) {
+            await this.getS3Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key! }));
             return;
         }
 
-        if (fileUrl.startsWith('/uploads/')) {
-            const resolved = path.resolve(process.cwd(), fileUrl.replace(/^\/+/, ''));
-            const uploadsRoot = path.resolve(process.cwd(), 'uploads');
-            if (resolved.startsWith(uploadsRoot) && fs.existsSync(resolved)) {
-                await fs.promises.unlink(resolved).catch(() => undefined);
-            }
+        const resolved = resolveLocalUploadPath(key!);
+        if (resolved && fs.existsSync(resolved)) {
+            await fs.promises.unlink(resolved).catch(() => undefined);
         }
     }
 
@@ -154,25 +164,6 @@ export class PostService {
         } catch (_error) {
             return { id: postId, unavailable: true };
         }
-    }
-
-    async createPost(createPostDto: CreatePostDto): Promise<Post> {
-        const user = await this.usersRepository.findOne({ where: { userId: createPostDto.ownerId } });
-        if (!user) {
-            throw new Error("User not found");
-        }
-
-        return this.postsRepository.save(this.postsRepository.create({
-            content: createPostDto.content,
-            mediaUrl: null,
-            visibility: 'public',
-            status: 'published',
-            authorId: user.userId,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-            reactions: [],
-            commentCount: 0,
-        }));
     }
 
     async listFeed(viewerUserId?: number, includeHidden = false, limit = 40) {
@@ -225,7 +216,7 @@ export class PostService {
         }));
 
         const post = await this.toFeedPost(row, actorId);
-        emitSocialEvent('post:created', { post, actorId });
+        emitPostEvent('post:created', post, { post, actorId });
         return { post };
     }
 
@@ -368,7 +359,7 @@ export class PostService {
         }
 
         if (row.mediaUrl && row.mediaUrl !== nextMedia) {
-            await this.deleteMediaUrl(row.mediaUrl);
+            await this.deleteMediaUrl(row.mediaUrl, Number(row.authorId), String(row._id));
         }
 
         row.content = nextContent;
@@ -377,7 +368,7 @@ export class PostService {
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
         const post = await this.toFeedPost(row, actorId);
-        emitSocialEvent('post:updated', { post, actorId });
+        emitPostEvent('post:updated', post, { post, actorId });
         return { message: 'Đã cập nhật bài viết', post };
     }
 
@@ -400,14 +391,14 @@ export class PostService {
         row.reactions.push({ userId: actorId, type: type || 'like', createdAt: new Date() });
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
-        emitSocialEvent('post:reactionUpdated', {
+        emitPostEvent('post:reactionUpdated', row, {
             postId,
             actorId,
             reaction: type || 'like',
             reactionCount: (row.reactions || []).length,
             post: await this.toFeedPost(row, actorId),
         });
-        emitSocialEvent('post:reaction', {
+        emitPostEvent('post:reaction', row, {
             postId,
             actorId,
             reaction: type || 'like',
@@ -448,14 +439,14 @@ export class PostService {
         row.reactions = (row.reactions || []).filter((item: any) => Number(item.userId) !== Number(actorId));
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
-        emitSocialEvent('post:reactionUpdated', {
+        emitPostEvent('post:reactionUpdated', row, {
             postId,
             actorId,
             reaction: null,
             reactionCount: (row.reactions || []).length,
             post: await this.toFeedPost(row, actorId),
         });
-        emitSocialEvent('post:reaction', {
+        emitPostEvent('post:reaction', row, {
             postId,
             actorId,
             reaction: null,
@@ -470,7 +461,7 @@ export class PostService {
         row.status = status;
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
-        emitSocialEvent('post:updated', { post: await this.toFeedPost(row), actorId: null });
+        emitPostEvent('post:updated', row, { post: await this.toFeedPost(row), actorId: null });
         return row;
     }
 

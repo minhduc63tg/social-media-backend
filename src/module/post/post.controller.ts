@@ -1,5 +1,4 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from "@nestjs/common";
-import { CreatePostDto } from "./dto/create-post.dto";
 import { PostService } from "./post.service";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
@@ -7,12 +6,6 @@ import { CurrentUser } from "../../common/auth/current-user.decorator";
 @Controller('social')
 export class PostController {
     constructor(private readonly postService: PostService) { }
-    @UseGuards(JwtAuthGuard)
-    @Post('post')
-    createPost(@Body() createPostDto: CreatePostDto) {
-        return this.postService.createPost(createPostDto);
-    }
-
     @Get('feed')
     listFeed(@CurrentUser() user: any, @Query('includeHidden') includeHidden?: string, @Query('limit') limit?: string) {
         return this.postService.listFeed(user?.id, String(includeHidden || '') === '1', Number(limit || 40));
