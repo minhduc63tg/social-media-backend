@@ -4,6 +4,7 @@ import { ObjectId } from "mongodb";
 import { Repository } from "typeorm";
 import { Notification } from "./notification.entity";
 import { emitToUser } from "../../common/socket/chat-socket";
+import { asMongo } from "../../common/database/mongo-query";
 
 @Injectable()
 export class NotificationService {
@@ -54,13 +55,11 @@ export class NotificationService {
 	async listByUser(userId: number, limit = 50) {
 		try {
 			const safeLimit = Math.min(Math.max(Number(limit || 50), 1), 200);
-			const rows = await this.notificationRepository.find({
+			const sorted = (await this.notificationRepository.find({
 				where: { userId: Number(userId) } as any,
-			});
-
-			const sorted = (rows as any[])
-				.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-				.slice(0, safeLimit);
+				order: { createdAt: 'DESC' },
+				take: safeLimit,
+			})) as any[];
 
 			return {
 				notifications: sorted.map((item: any) => ({
@@ -110,11 +109,10 @@ export class NotificationService {
 
 	async markAllRead(userId: number) {
 		try {
-			const rows = await this.notificationRepository.find({ where: { userId: Number(userId) } as any });
-			for (const row of rows as any[]) {
-				row.isRead = true;
-				await this.notificationRepository.save(row);
-			}
+			await asMongo(this.notificationRepository).updateMany(
+				{ userId: Number(userId), isRead: { $ne: true } },
+				{ $set: { isRead: true } },
+			);
 			emitToUser(Number(userId), 'notification:all-read', { userId: Number(userId) });
 		} catch {
 			// non-critical: ignore DB errors for bulk read marking

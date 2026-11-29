@@ -22,21 +22,7 @@ export class FriendshipController {
 		return this.friendshipService.listIncomingRequests(user.id);
 	}
 
-	@Get('users/search')
-	async findUsers(@CurrentUser() user: any, @Query('q') q: string) {
-		const rows = await this.userService.searchUsers(String(q || '').trim(), user.id);
-		return {
-			users: rows.map((item) => ({
-				id: item.userId,
-				fullName: item.displayName,
-				avatarUrl: item.avatarUrl,
-				email: item.email,
-				phone: item.phone,
-				role: item.role,
-				accountStatus: item.status,
-			})),
-		};
-	}
+	// GET users/search do UserController xử lý (không trả email/SĐT người lạ).
 
 	@Post('friends/request')
 	requestFriend(@CurrentUser() user: any, @Body() body: { userId: number }) {

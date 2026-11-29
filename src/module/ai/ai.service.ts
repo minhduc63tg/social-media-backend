@@ -327,14 +327,12 @@ export class AiService implements OnModuleInit {
         this.logger.log(
           "ChromaDB đang trống. Tiến hành seed dữ liệu từ knowledge.json...",
         );
-        const filePath = path.join(
-          process.cwd(),
-          "src",
-          "module",
-          "ai",
-          "data",
-          "knowledge.json",
-        );
+        // Chạy từ src (ts-node/nest start) hoặc từ dist (bản build) đều tìm được file.
+        const candidates = [
+          path.join(__dirname, "data", "knowledge.json"),
+          path.join(process.cwd(), "src", "module", "ai", "data", "knowledge.json"),
+        ];
+        const filePath = candidates.find((item) => fs.existsSync(item)) || candidates[candidates.length - 1];
 
         if (!fs.existsSync(filePath)) {
           this.logger.warn(
@@ -443,11 +441,12 @@ export class AiService implements OnModuleInit {
     }
 
     // 1. Lấy lịch sử trước- Lúc này db chưa có tin nhắn hiện tại
-    const historyDocs = await this.aiMessageRepo.find({
+    // Lấy các lượt GẦN NHẤT (sắp giảm dần rồi đảo lại theo thứ tự thời gian).
+    const historyDocs = (await this.aiMessageRepo.find({
       where: { userId },
-      order: { createdAt: "ASC" },
+      order: { createdAt: "DESC" },
       take: MAX_HISTORY_TURNS * 2,
-    });
+    })).reverse();
 
     // Convert to ChatHistoryEntryDto format
     const history: ChatHistoryEntryDto[] = historyDocs.map((doc) => ({

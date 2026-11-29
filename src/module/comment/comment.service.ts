@@ -1,15 +1,14 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
-import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { InjectRepository } from "@nestjs/typeorm";
 import { ObjectId } from "mongodb";
 import { Repository } from "typeorm";
-import * as fs from "fs";
-import * as path from "path";
 import { Comment } from "./comment.entity";
 import { UserService } from "../user/user.service";
-import { PostService } from "../post/post.service";
+import { PostService, PostViewer } from "../post/post.service";
 import { NotificationService } from "../notification/notification.service";
-import { emitSocialEvent } from "../../common/socket/chat-socket";
+import { emitPostEvent } from "../../common/socket/chat-socket";
+import { storeUpload } from "../../common/storage/storage";
+import { assertMediaUpload, buildMediaFileName, decodeBase64Upload, UPLOAD_LIMITS } from "../../common/storage/upload-policy";
 
 @Injectable()
 export class CommentService {
@@ -28,32 +27,6 @@ export class CommentService {
 	private async findCommentById(commentId: string) {
 		if (!this.isValidObjectId(commentId)) return null;
 		return this.commentRepository.findOne({ where: { _id: new ObjectId(commentId) as any } });
-	}
-
-	private getS3Config() {
-		const bucket = process.env.AWS_S3_BUCKET || process.env.AWS_BUCKET_NAME || process.env.S3_BUCKET || '';
-		const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'ap-southeast-1';
-		return { bucket, region };
-	}
-
-	private getS3Client() {
-		const { region } = this.getS3Config();
-		return new S3Client({
-			region,
-			credentials: process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
-				? {
-					accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-					secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-					sessionToken: process.env.AWS_SESSION_TOKEN || undefined,
-				}
-				: undefined,
-		});
-	}
-
-	private safeFileName(name: string) {
-		const ext = path.extname(name || '').slice(0, 24);
-		const base = path.basename(name || 'comment-image', ext).replace(/[^a-zA-Z0-9-_]/g, '-').slice(0, 64) || 'comment-image';
-		return `${Date.now()}-${base}${ext}`;
 	}
 
 	private async mapComment(row: any, viewerUserId?: number) {
@@ -78,7 +51,9 @@ export class CommentService {
 		};
 	}
 
-	async listPostComments(postId: string, viewerUserId?: number, limit = 20, offset = 0) {
+	async listPostComments(postId: string, viewer: PostViewer, limit = 20, offset = 0) {
+		await this.postService.getViewablePost(postId, viewer);
+		const viewerUserId = typeof viewer === 'number' ? viewer : Number(viewer?.id || 0) || undefined;
 		const rows = await this.commentRepository.find({
 			where: { postId } as any,
 			order: { createdAt: 'ASC' },
@@ -109,7 +84,7 @@ export class CommentService {
 	}
 
 	async createComment(actorId: number, postId: string, content: string, parentCommentId?: string | null, imageUrl?: string | null) {
-		await this.postService.getPostById(postId);
+		await this.postService.getViewablePost(postId, actorId);
 		const normalizedContent = String(content || '').trim();
 		const normalizedImageUrl = imageUrl ? String(imageUrl).trim() : null;
 		const normalizedParentId = parentCommentId ? String(parentCommentId).trim() : null;
@@ -151,7 +126,8 @@ export class CommentService {
 		}
 
 		const comment = await this.mapComment(row, actorId);
-		emitSocialEvent('comment:created', {
+		// Bài private/ẩn: chỉ gửi cho tác giả + staff (giống event bài viết).
+		emitPostEvent('comment:created', post, {
 			postId,
 			parentCommentId: normalizedParentId,
 			actorId,
@@ -170,33 +146,15 @@ export class CommentService {
 	}
 
 	async uploadCommentBase64(actorId: number, body: { fileName: string; contentType: string; base64Data: string }) {
-		if (!body?.base64Data) {
-			throw new BadRequestException('Thieu du lieu anh binh luan');
-		}
-		const contentType = body.contentType || 'application/octet-stream';
-		if (!contentType.startsWith('image/')) {
-			throw new BadRequestException('Binh luan chi ho tro tep anh');
-		}
-		const rawBase64 = String(body.base64Data).includes(',')
-			? String(body.base64Data).split(',').pop() || ''
-			: String(body.base64Data);
-		const buffer = Buffer.from(rawBase64, 'base64');
-		const outputName = this.safeFileName(body.fileName || 'comment-image');
-		const { bucket, region } = this.getS3Config();
-		if (bucket) {
-			const key = `uploads/comments/${actorId}/${outputName}`;
-			await this.getS3Client().send(new PutObjectCommand({
-				Bucket: bucket,
-				Key: key,
-				Body: buffer,
-				ContentType: contentType,
-			}));
-			return { mediaUrl: `https://${bucket}.s3.${region}.amazonaws.com/${key}` };
-		}
-		const outputDir = path.join(process.cwd(), 'uploads', 'comments', String(actorId));
-		await fs.promises.mkdir(outputDir, { recursive: true });
-		await fs.promises.writeFile(path.join(outputDir, outputName), buffer);
-		return { mediaUrl: `/uploads/comments/${actorId}/${outputName}` };
+		const { contentType, ext } = assertMediaUpload(body?.contentType, 'image');
+		const buffer = decodeBase64Upload(body?.base64Data, UPLOAD_LIMITS.comment);
+		const outputName = buildMediaFileName(body?.fileName || 'comment-image', ext);
+		const { url } = await storeUpload({
+			key: `uploads/comments/${actorId}/${outputName}`,
+			buffer,
+			contentType,
+		});
+		return { mediaUrl: url };
 	}
 
 	async reactComment(actorId: number, commentId: string, type: string) {
@@ -204,11 +162,12 @@ export class CommentService {
 		if (!row || row.status !== 'visible') {
 			throw new NotFoundException('Khong tim thay binh luan');
 		}
+		const post = await this.postService.getViewablePost(row.postId, actorId);
 		row.reactions = (row.reactions || []).filter((item: any) => Number(item.userId) !== Number(actorId));
 		row.reactions.push({ userId: actorId, type: type || 'like', createdAt: new Date() });
 		row.updatedAt = new Date();
 		await this.commentRepository.save(row);
-		emitSocialEvent('comment:reaction', {
+		emitPostEvent('comment:reaction', post, {
 			postId: row.postId,
 			commentId,
 			actorId,
@@ -228,11 +187,12 @@ export class CommentService {
 		return { message: 'Da cap nhat tuong tac binh luan', comment: await this.mapComment(row, actorId) };
 	}
 
-	async listCommentReactions(commentId: string) {
+	async listCommentReactions(commentId: string, viewer: PostViewer) {
 		const row = await this.findCommentById(commentId);
 		if (!row || row.status !== 'visible') {
 			throw new NotFoundException('Khong tim thay binh luan');
 		}
+		await this.postService.getViewablePost(row.postId, viewer);
 		const reactions: any[] = [];
 		for (const reaction of row.reactions || []) {
 			const actor = await this.userService.findOne(Number(reaction.userId));
@@ -252,10 +212,11 @@ export class CommentService {
 		if (!row || row.status !== 'visible') {
 			throw new NotFoundException('Khong tim thay binh luan');
 		}
+		const post = await this.postService.getViewablePost(row.postId, actorId);
 		row.reactions = (row.reactions || []).filter((item: any) => Number(item.userId) !== Number(actorId));
 		row.updatedAt = new Date();
 		await this.commentRepository.save(row);
-		emitSocialEvent('comment:reaction', {
+		emitPostEvent('comment:reaction', post, {
 			postId: row.postId,
 			commentId,
 			actorId,
@@ -290,7 +251,7 @@ export class CommentService {
 		await this.commentRepository.save(row);
 		await this.postService.decreaseCommentCount(row.postId);
 		const updatedPost = await this.postService.getPostById(row.postId);
-		emitSocialEvent('comment:deleted', {
+		emitPostEvent('comment:deleted', updatedPost, {
 			postId: row.postId,
 			commentId,
 			actorId,

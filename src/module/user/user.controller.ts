@@ -141,7 +141,7 @@ export class UserController {
     @UseGuards(JwtAuthGuard)
     @Get('users/:id/posts')
     async getUserPosts(@CurrentUser() user: any, @Param('id') id: string, @Query('limit') limit?: string) {
-        return this.postService.listUserPosts(Number(id), user.id, Number(limit || 20));
+        return this.postService.listUserPosts(Number(id), user, Number(limit || 20));
     }
 
     @UseGuards(JwtAuthGuard)

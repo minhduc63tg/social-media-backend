@@ -1,7 +1,7 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { ObjectId } from "mongodb";
-import { In, Repository } from "typeorm";
+import { In, Like, Repository } from "typeorm";
 import { Report } from "./report.entity";
 import { ReportStatus } from "../../common/enum/report-status.enum";
 import { ReportType } from "../../common/enum/report-type.enum";
@@ -11,9 +11,12 @@ import { Comment } from "../comment/comment.entity";
 import { UserRole } from "../../common/enum/user-role.enum";
 import { UserStatus } from "../../common/enum/user-status.enum";
 import { AuditLog } from "../audit-log/audit-log.entity";
+import { RefreshToken } from "../auth/refresh-token.entity";
+import { asMongo } from "../../common/database/mongo-query";
 import { Notification } from "../notification/notification.entity";
 import { clearChatUserRevocation, emitPostEvent, emitToStaff, emitToUser, revokeChatUserSessions } from "../../common/socket/chat-socket";
 import { SystemSettingService } from "../system-setting/system-setting.service";
+import { assertPasswordPolicy } from "../../common/auth/password-policy";
 
 function toClientUser(user: any) {
 	const permissions = typeof user?.permissions === 'string'
@@ -77,6 +80,8 @@ export class ReportService {
 		private readonly commentRepository: Repository<Comment>,
 		@InjectRepository(AuditLog, 'mariadb')
 		private readonly auditLogRepository: Repository<AuditLog>,
+		@InjectRepository(RefreshToken, 'mariadb')
+		private readonly refreshTokenRepository: Repository<RefreshToken>,
 		@InjectRepository(Notification, 'mongodb')
 		private readonly notificationRepository: Repository<Notification>,
 		private readonly systemSettingService: SystemSettingService,
@@ -134,6 +139,11 @@ export class ReportService {
 		}
 		return rows.map((r) => ({
 			...r,
+			// Alias cho client (app đọc id/targetType/details/createdAt).
+			id: r.reportId,
+			targetType: String(r.reportType || '').toLowerCase(),
+			details: r.description,
+			createdAt: r.createAt,
 			reporterName: r.userId ? (userMap.get(Number(r.userId)) || null) : null,
 			reviewerName: r.reviewerId ? (userMap.get(Number(r.reviewerId)) || null) : null,
 			assigneeName: r.assignedTo ? (userMap.get(Number(r.assignedTo)) || null) : null,
@@ -181,6 +191,7 @@ export class ReportService {
 	}
 
 	private revokeUserSession(userId: number, reason: string) {
+		void this.refreshTokenRepository.delete({ userId }).catch(() => undefined);
 		revokeChatUserSessions(userId, reason);
 	}
 
@@ -221,6 +232,42 @@ export class ReportService {
 			throw new BadRequestException('Trạng thái tài khoản không hợp lệ');
 		}
 		return raw as UserStatus;
+	}
+
+	private normalizeUserRole(role: unknown) {
+		const raw = String(role || '').toUpperCase();
+		if (!Object.values(UserRole).includes(raw as UserRole)) {
+			throw new BadRequestException('Vai trò không hợp lệ');
+		}
+		return raw as UserRole;
+	}
+
+	/** Trạng thái do admin áp đặt — moderator không được thay đổi. */
+	private static readonly ADMIN_ONLY_STATUSES = [UserStatus.LOCKED, UserStatus.DELETED, UserStatus.BLOCKED, UserStatus.HIDDEN];
+
+	/**
+	 * Quy tắc chung khi staff tác động lên một tài khoản:
+	 * - Không ai tự xử lý chính mình.
+	 * - Moderator không được tác động lên ADMIN/MODERATOR, cũng như tài khoản đang ở trạng thái do admin áp đặt.
+	 */
+	private async loadModerationTarget(actor: any, userId: number) {
+		const user = await this.userRepository.findOne({ where: { userId } });
+		if (!user) throw new NotFoundException('Không tìm thấy người dùng');
+		if (Number(actor?.id) === Number(user.userId)) {
+			throw new ForbiddenException('Không thể tự thực hiện thao tác này trên tài khoản của mình');
+		}
+		if (!isAdmin(actor)) {
+			const targetRole = String(user.role || '').toUpperCase();
+			if (targetRole === UserRole.ADMIN || targetRole === UserRole.MODERATOR) {
+				throw new ForbiddenException('Kiểm duyệt viên không thể xử lý tài khoản quản trị');
+			}
+			if (ReportService.ADMIN_ONLY_STATUSES.includes(user.status)) {
+				throw new ForbiddenException('Tài khoản này đang được quản trị viên xử lý');
+			}
+		} else if (String(user.role || '').toUpperCase() === UserRole.ADMIN) {
+			throw new ForbiddenException('Không thể xử lý tài khoản quản trị viên khác');
+		}
+		return user;
 	}
 
 	async submitReport(actorId: number, body: any) {
@@ -291,7 +338,7 @@ export class ReportService {
 		}
 
 		report.status = this.normalizeReportStatus(body?.status, report.status);
-		report.resolutionNote = body?.resolutionNote || null;
+		report.resolutionNote = body?.resolutionNote || body?.resolution || null;
 		report.reviewerId = actor.id;
 		if ([ReportStatus.RESOLVED, ReportStatus.REJECTED].includes(report.status)) {
 			report.resolvedBy = actor.id;
@@ -354,18 +401,24 @@ export class ReportService {
 	async getAdminStats(actor: any) {
 		this.assertAdmin(actor);
 
-		const [users, posts, comments, reportRows, postRows, commentRows] = await Promise.all([
+		// Đếm và cộng dồn ngay trong DB thay vì tải toàn bộ bài/bình luận/báo cáo.
+		const sumReactions = async (repo: Repository<any>) => {
+			const [row] = await asMongo(repo).aggregate([
+				{ $project: { n: { $size: { $ifNull: ['$reactions', []] } } } },
+				{ $group: { _id: null, total: { $sum: '$n' } } },
+			]).toArray();
+			return Number((row as any)?.total || 0);
+		};
+		const [users, posts, comments, pendingReports, resolvedReports, postReactions, commentReactions] = await Promise.all([
 			this.userRepository.count(),
 			this.postRepository.count(),
 			this.commentRepository.count(),
-			this.reportRepository.find({} as any),
-			this.postRepository.find({ order: { createdAt: 'DESC' } } as any),
-			this.commentRepository.find({} as any),
+			this.reportRepository.count({ where: { status: ReportStatus.PENDING } }),
+			this.reportRepository.count({ where: { status: ReportStatus.RESOLVED } }),
+			sumReactions(this.postRepository),
+			sumReactions(this.commentRepository),
 		]);
-
-		const totalReactions = [...(postRows as any[]), ...(commentRows as any[])].reduce((sum, item) => sum + Number(item?.reactions?.length || 0), 0);
-		const pendingReports = (reportRows as any[]).filter((item) => String(item?.status || '').toUpperCase() === ReportStatus.PENDING).length;
-		const resolvedReports = (reportRows as any[]).filter((item) => String(item?.status || '').toUpperCase() === ReportStatus.RESOLVED).length;
+		const totalReactions = postReactions + commentReactions;
 
 		return {
 			stats: {
@@ -385,16 +438,21 @@ export class ReportService {
 		this.assertStaff(actor);
 		this.assertPermission(actor, 'manage_users');
 
-		const rows = await this.userRepository.find({ take: Math.min(Math.max(Number(limit || 50), 1), 200) });
-		const normalized = String(keyword || '').toLowerCase().trim();
-		const users = rows.filter((item) => {
-			if (!normalized) return true;
-			return (
-				String(item.displayName || '').toLowerCase().includes(normalized) ||
-				String(item.email || '').toLowerCase().includes(normalized) ||
-				String(item.phone || '').toLowerCase().includes(normalized)
-			);
-		}).map((item) => toClientUser(item));
+		// Lọc trong DB trước rồi mới giới hạn (trước đây lấy N người đầu rồi mới lọc → tìm sót).
+		const take = Math.min(Math.max(Number(limit || 50), 1), 200);
+		const normalized = String(keyword || '').trim();
+		const pattern = Like(`%${normalized}%`);
+		const where = normalized
+			? [
+				{ displayName: pattern },
+				{ email: pattern },
+				{ phone: pattern },
+				{ username: pattern },
+				...(/^\d+$/.test(normalized) ? [{ userId: Number(normalized) }] : []),
+			]
+			: undefined;
+		const rows = await this.userRepository.find({ where, order: { userId: 'DESC' }, take });
+		const users = rows.map((item) => toClientUser(item));
 
 		return { users };
 	}
@@ -402,13 +460,10 @@ export class ReportService {
 	async updateUser(actor: any, userId: number, body: any) {
 		this.assertAdmin(actor);
 
-		const user = await this.userRepository.findOne({ where: { userId } });
-		if (!user) {
-			throw new NotFoundException('Không tìm thấy người dùng');
-		}
+		const user = await this.loadModerationTarget(actor, userId);
 
 		if (body?.role) {
-			(user as any).role = String(body.role).toUpperCase();
+			user.role = this.normalizeUserRole(body.role);
 		}
 		if (body?.accountStatus) {
 			(user as any).status = this.normalizeUserStatus(body.accountStatus);
@@ -469,8 +524,9 @@ export class ReportService {
 	async createModerator(actor: any, body: any) {
 		this.assertAdmin(actor);
 		const username = String(body?.username || '').trim();
-		const password = String(body?.password || '').trim();
+		const password = String(body?.password || '');
 		if (!username || !password) throw new BadRequestException('Tên đăng nhập và mật khẩu là bắt buộc');
+		assertPasswordPolicy(password);
 		const existing = await this.userRepository.findOne({ where: { username } });
 		if (existing) throw new BadRequestException('Tên đăng nhập đã tồn tại');
 		const bcrypt = await import('bcryptjs');
@@ -496,8 +552,7 @@ export class ReportService {
 
 	async deleteUser(actor: any, userId: number) {
 		this.assertAdmin(actor);
-		const user = await this.userRepository.findOne({ where: { userId } });
-		if (!user) throw new NotFoundException('Không tìm thấy người dùng');
+		const user = await this.loadModerationTarget(actor, userId);
 		user.status = UserStatus.DELETED;
 		user.refreshToken = null as any;
 		await this.userRepository.save(user);
@@ -509,9 +564,12 @@ export class ReportService {
 
 	async updateModeratorPermissions(actor: any, userId: number, body: any) {
 		this.assertAdmin(actor);
-		const user = await this.userRepository.findOne({ where: { userId } });
-		if (!user) throw new NotFoundException('Không tìm thấy kiểm duyệt viên');
-		user.role = body?.role ? String(body.role).toUpperCase() as UserRole : UserRole.MODERATOR;
+		const user = await this.loadModerationTarget(actor, userId);
+		const nextRole = body?.role ? this.normalizeUserRole(body.role) : UserRole.MODERATOR;
+		if (nextRole === UserRole.ADMIN) {
+			throw new ForbiddenException('Không thể cấp quyền quản trị viên qua chức năng này');
+		}
+		user.role = nextRole;
 		if (body?.accountStatus) user.status = this.normalizeUserStatus(body.accountStatus);
 		if (body?.permissions !== undefined) {
 			user.permissions = normalizePermissions(body.permissions, DEFAULT_MODERATOR_PERMISSIONS).join(',');
@@ -564,10 +622,12 @@ export class ReportService {
 	async warnUser(actor: any, userId: number, reason?: string) {
 		this.assertStaff(actor);
 		this.assertPermission(actor, 'manage_users');
-		const user = await this.userRepository.findOne({ where: { userId } });
-		if (!user) throw new NotFoundException('Không tìm thấy người dùng');
+		const user = await this.loadModerationTarget(actor, userId);
 		user.warningCount = Number(user.warningCount || 0) + 1;
-		user.status = UserStatus.WARNING;
+		// Không hạ nhẹ trạng thái đang nặng hơn (hạn chế, tạm khóa...).
+		if ([UserStatus.ACTIVE, UserStatus.WARNING].includes(user.status)) {
+			user.status = UserStatus.WARNING;
+		}
 		user.restrictionReason = reason || 'Cảnh cáo bởi kiểm duyệt viên';
 		await this.userRepository.save(user);
 		await this.audit(actor, 'Cảnh cáo người dùng', 'USER', userId, user.restrictionReason);
@@ -579,8 +639,10 @@ export class ReportService {
 	async restrictUser(actor: any, userId: number, reason?: string) {
 		this.assertStaff(actor);
 		this.assertPermission(actor, 'manage_users');
-		const user = await this.userRepository.findOne({ where: { userId } });
-		if (!user) throw new NotFoundException('Không tìm thấy người dùng');
+		const user = await this.loadModerationTarget(actor, userId);
+		if (user.status === UserStatus.TEMP_LOCKED) {
+			throw new BadRequestException('Tài khoản đang bị tạm khóa; hãy khôi phục trước khi đổi sang hạn chế');
+		}
 		user.status = UserStatus.RESTRICTED;
 		user.restrictionReason = reason || 'Hạn chế bởi kiểm duyệt viên';
 		await this.userRepository.save(user);
@@ -593,8 +655,7 @@ export class ReportService {
 	async tempLockUser(actor: any, userId: number, reason?: string) {
 		this.assertStaff(actor);
 		this.assertPermission(actor, 'manage_users');
-		const user = await this.userRepository.findOne({ where: { userId } });
-		if (!user) throw new NotFoundException('Không tìm thấy người dùng');
+		const user = await this.loadModerationTarget(actor, userId);
 		user.status = UserStatus.TEMP_LOCKED;
 		user.lockedUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 		user.restrictionReason = reason || 'Tạm khóa bởi kiểm duyệt viên';
@@ -610,8 +671,7 @@ export class ReportService {
 	async restoreUser(actor: any, userId: number) {
 		this.assertStaff(actor);
 		this.assertPermission(actor, 'manage_users');
-		const user = await this.userRepository.findOne({ where: { userId } });
-		if (!user) throw new NotFoundException('Không tìm thấy người dùng');
+		const user = await this.loadModerationTarget(actor, userId);
 		user.status = UserStatus.ACTIVE;
 		user.lockedUntil = null as any;
 		user.restrictionReason = null as any;

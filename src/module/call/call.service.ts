@@ -259,11 +259,11 @@ export class CallService {
 	async listByUser(userId: number, limit = 50) {
 		try {
 			const safeLimit = Math.min(Math.max(Number(limit || 50), 1), 200);
-			const rows = (await this.callRepository.find()) as any[];
-			const mine = rows
-				.filter((item) => Array.isArray(item.participantIds) && item.participantIds.map(Number).includes(Number(userId)))
-				.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-				.slice(0, safeLimit);
+			const mine = (await this.callRepository.find({
+				where: { participantIds: Number(userId) } as any,
+				order: { createdAt: 'DESC' },
+				take: safeLimit,
+			})) as any[];
 			return { calls: mine.map((item) => this.serialize(item)) };
 		} catch (error) {
 			throw new InternalServerErrorException('Không thể tải lịch sử cuộc gọi');
@@ -275,10 +275,11 @@ export class CallService {
 		await this.conversationService.ensureMembership(conversationId, actorId);
 		try {
 			const safeLimit = Math.min(Math.max(Number(limit || 50), 1), 200);
-			const rows = (await this.callRepository.find({ where: { conversationId: String(conversationId) } as any })) as any[];
-			const sorted = rows
-				.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-				.slice(0, safeLimit);
+			const sorted = (await this.callRepository.find({
+				where: { conversationId: String(conversationId) } as any,
+				order: { createdAt: 'DESC' },
+				take: safeLimit,
+			})) as any[];
 			return { calls: sorted.map((item) => this.serialize(item)) };
 		} catch (error) {
 			throw new InternalServerErrorException('Không thể tải lịch sử cuộc gọi');

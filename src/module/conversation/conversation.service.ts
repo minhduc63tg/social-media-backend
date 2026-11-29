@@ -1,12 +1,14 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { createHash } from "crypto";
+import { createHash, timingSafeEqual } from "crypto";
+import * as bcrypt from "bcryptjs";
 import { ObjectId } from "mongodb";
 import { Repository } from "typeorm";
 import { Conversation } from "./conversation.entity";
 import { Message } from "../message/message.entity";
 import { UserService } from "../user/user.service";
 import { FriendshipService } from "../friendship/friendship.service";
+import { asMongo, notExpiredFilter } from "../../common/database/mongo-query";
 import { emitToConversation, emitToUser, getChatUserLastActiveAt, invalidateConversationMembership, isChatUserOnline, removeFromConversationRoom } from "../../common/socket/chat-socket";
 
 @Injectable()
@@ -94,6 +96,31 @@ export class ConversationService {
 		};
 	}
 
+	/**
+	 * Bổ sung thông tin theo người xem mà app cần: cài đặt thông báo, người đối diện (chat 1-1)
+	 * và trạng thái chặn giữa hai bên.
+	 */
+	private async withViewerExtras(mapped: any, conversation: any, viewerId: number) {
+		const extras: any = {
+			viewerSettings: { notificationsEnabled: mapped.notificationsEnabled },
+			directPeerId: null,
+			isBlockedByMe: false,
+			isBlockedMe: false,
+		};
+		if (conversation?.type === 'direct') {
+			const peer = (conversation.members || []).find((m: any) => Number(m.userId) !== Number(viewerId));
+			if (peer) {
+				const peerId = Number(peer.userId);
+				const [blockedByMe, blockedMe] = await Promise.all([
+					this.friendshipService.isBlockedBy(viewerId, peerId),
+					this.friendshipService.isBlockedBy(peerId, viewerId),
+				]);
+				Object.assign(extras, { directPeerId: peerId, isBlockedByMe: blockedByMe, isBlockedMe: blockedMe });
+			}
+		}
+		return { ...mapped, ...extras };
+	}
+
 	private mapPinnedMessagePreview(row: any, conversation: any) {
 		const senderId = Number(row.senderId || 0);
 		const senderMember = (conversation?.members || []).find((item: any) => Number(item.userId) === senderId);
@@ -162,12 +189,23 @@ export class ConversationService {
 	}
 
 	private hashSecret(value: string) {
-		return createHash('sha256').update(String(value || '').trim()).digest('hex');
+		return bcrypt.hash(String(value || '').trim(), 10);
 	}
 
-	private verifySecret(value: string, hash?: string | null) {
+	private isLegacySecretHash(hash?: string | null) {
+		return /^[a-f0-9]{64}$/i.test(String(hash || ''));
+	}
+
+	/** Hỗ trợ cả hash bcrypt mới và sha256 cũ (dữ liệu trước khi nâng cấp). */
+	private async verifySecret(value: string, hash?: string | null) {
 		if (!hash) return false;
-		return this.hashSecret(value) === String(hash);
+		const plain = String(value || '').trim();
+		if (this.isLegacySecretHash(hash)) {
+			const actual = Buffer.from(createHash('sha256').update(plain).digest('hex'), 'hex');
+			const expected = Buffer.from(String(hash), 'hex');
+			return actual.length === expected.length && timingSafeEqual(actual, expected);
+		}
+		return bcrypt.compare(plain, String(hash));
 	}
 
 	private isMuted(member: any) {
@@ -184,25 +222,21 @@ export class ConversationService {
 		return Number.isNaN(time) ? 0 : time;
 	}
 
+	/** Đếm tin chưa đọc ngay trong DB (không tải toàn bộ tin của hội thoại). */
 	private async countUnreadMessages(conversation: any, viewerId: number) {
 		const member = this.getMemberByUserId(conversation, viewerId);
-		const lastReadAt = member?.lastReadAt ? new Date(member.lastReadAt) : null;
-		const deletedHistoryAt = member?.deletedHistoryAt ? new Date(member.deletedHistoryAt) : null;
-		const rows = await this.messageRepository.find({
-			where: { conversationId: String(conversation._id) } as any,
-			order: { createdAt: 'ASC' },
-		});
-
-		return rows.filter((item: any) => {
-			if (!item || item.isRecalled) return false;
-			if (this.isExpiredMessage(item)) return false;
-			if ((item.deletedForUserIds || []).some((uid: number) => Number(uid) === Number(viewerId))) return false;
-			if (Number(item.senderId) === Number(viewerId)) return false;
-			if (!lastReadAt) return true;
-			const createdAt = new Date(item.createdAt).getTime();
-			if (deletedHistoryAt && !Number.isNaN(createdAt) && createdAt <= deletedHistoryAt.getTime()) return false;
-			return !Number.isNaN(createdAt) && createdAt > lastReadAt.getTime();
-		}).length;
+		const marks = [member?.lastReadAt, member?.deletedHistoryAt]
+			.map((value) => (value ? new Date(value) : null))
+			.filter((value): value is Date => Boolean(value) && !Number.isNaN((value as Date).getTime()));
+		const since = marks.length ? new Date(Math.max(...marks.map((d) => d.getTime()))) : null;
+		return asMongo(this.messageRepository).count({
+			conversationId: String(conversation._id),
+			senderId: { $ne: Number(viewerId) },
+			isRecalled: { $ne: true },
+			deletedForUserIds: { $ne: Number(viewerId) },
+			...(since ? { createdAt: { $gt: since } } : {}),
+			$and: [notExpiredFilter()],
+		} as any);
 	}
 
 	private normalizeRole(role: unknown) {
@@ -277,14 +311,21 @@ export class ConversationService {
 		return changed;
 	}
 
-	async listConversations(userId: number) {
-		const rows = await this.conversationRepository.find();
+	/** Các hội thoại mà user là thành viên (lọc trong DB). */
+	async listMemberConversations(userId: number) {
+		const rows = await asMongo(this.conversationRepository).find({
+			where: { 'members.userId': Number(userId) } as any,
+		});
 		for (const row of rows as any[]) {
 			if (this.enforceSingleLeaderSingleDeputy(row)) {
 				await this.conversationRepository.save(row);
 			}
 		}
-		const mine = rows.filter((item: any) => (item.members || []).some((m: any) => m.userId === userId));
+		return rows as any[];
+	}
+
+	async listConversations(userId: number) {
+		const mine = await this.listMemberConversations(userId);
 		await this.hydrateMemberAvatars(mine);
 		const sorted = [...mine].sort((a: any, b: any) => {
 			const aPinned = Boolean(this.getMemberByUserId(a, userId)?.isPinned);
@@ -294,7 +335,7 @@ export class ConversationService {
 		});
 		const conversations = await Promise.all(
 			sorted.map(async (item) => ({
-				...this.mapConversation(item, userId),
+				...(await this.withViewerExtras(this.mapConversation(item, userId), item, userId)),
 				pinnedMessages: await this.getPinnedMessagePreviews(item, userId),
 				unreadCount: await this.countUnreadMessages(item, userId),
 			})),
@@ -312,14 +353,13 @@ export class ConversationService {
 			throw new NotFoundException('Người dùng không tồn tại');
 		}
 
-		const all = await this.conversationRepository.find();
-		const existed = all.find(
-			(item: any) =>
-				item.type === 'direct' &&
-				(item.members || []).length === 2 &&
-				(item.members || []).some((m: any) => m.userId === actorId) &&
-				(item.members || []).some((m: any) => m.userId === targetUserId),
-		);
+		const existed = await asMongo(this.conversationRepository).findOne({
+			where: {
+				type: 'direct',
+				members: { $size: 2 },
+				'members.userId': { $all: [Number(actorId), Number(targetUserId)] },
+			} as any,
+		});
 
 		if (existed) {
 			return { conversation: this.mapConversation(existed, actorId) };
@@ -466,7 +506,7 @@ export class ConversationService {
 	async getConversationDetail(conversationId: string, userId: number) {
 		const conversation = await this.ensureMembership(conversationId, userId);
 		await this.hydrateMemberAvatars([conversation]);
-		return { conversation: this.mapConversation(conversation, userId) };
+		return { conversation: await this.withViewerExtras(this.mapConversation(conversation, userId), conversation, userId) };
 	}
 
 	async updatePreferences(
@@ -508,14 +548,14 @@ export class ConversationService {
 			const providedPassword = String(body.hiddenPassword || '').trim();
 			if (body.hidden) {
 				if (!providedPassword) throw new BadRequestException('Cần mật khẩu ẩn để bật trạng thái ẩn');
-				member.hiddenPasswordHash = this.hashSecret(providedPassword);
+				member.hiddenPasswordHash = await this.hashSecret(providedPassword);
 				const deletedForUserIds = Array.isArray(conversation.deletedForUserIds) ? [...conversation.deletedForUserIds] : [];
 				if (!deletedForUserIds.some((item: number) => Number(item) === Number(userId))) {
 					deletedForUserIds.push(userId);
 				}
 				conversation.deletedForUserIds = deletedForUserIds;
 			} else {
-				if (member?.hiddenPasswordHash && !this.verifySecret(providedPassword, member.hiddenPasswordHash)) {
+				if (member?.hiddenPasswordHash && !(await this.verifySecret(providedPassword, member.hiddenPasswordHash))) {
 					throw new BadRequestException('Mật khẩu ẩn không đúng');
 				}
 				conversation.deletedForUserIds = (Array.isArray(conversation.deletedForUserIds) ? conversation.deletedForUserIds : []).filter((item: number) => Number(item) !== Number(userId));
@@ -526,14 +566,14 @@ export class ConversationService {
 			const providedPassword = String(body.lockedPassword || '').trim();
 			if (body.locked) {
 				if (!providedPassword) throw new BadRequestException('Cần mật khẩu khóa để bật trạng thái khóa');
-				member.lockPasswordHash = this.hashSecret(providedPassword);
+				const lockPasswordHash = await this.hashSecret(providedPassword);
 				conversation.members = (conversation.members || []).map((item: any) =>
 					Number(item.userId) === Number(userId)
-						? { ...item, isLocked: true, lockedAt: now, lockPasswordHash: this.hashSecret(providedPassword) }
+						? { ...item, isLocked: true, lockedAt: now, lockPasswordHash }
 						: item,
 				);
 			} else {
-				if (member?.lockPasswordHash && !this.verifySecret(providedPassword, member.lockPasswordHash)) {
+				if (member?.lockPasswordHash && !(await this.verifySecret(providedPassword, member.lockPasswordHash))) {
 					throw new BadRequestException('Mật khẩu khóa không đúng');
 				}
 				conversation.members = (conversation.members || []).map((item: any) =>
@@ -561,8 +601,12 @@ export class ConversationService {
 		if (!isHidden) {
 			return { ok: true, conversation: this.mapConversation(conversation, userId) };
 		}
-		if (!member?.hiddenPasswordHash || !this.verifySecret(hiddenPassword, member.hiddenPasswordHash)) {
+		if (!member?.hiddenPasswordHash || !(await this.verifySecret(hiddenPassword, member.hiddenPasswordHash))) {
 			throw new BadRequestException('Mật khẩu ẩn không đúng');
+		}
+		if (this.isLegacySecretHash(member.hiddenPasswordHash)) {
+			member.hiddenPasswordHash = await this.hashSecret(hiddenPassword);
+			await this.conversationRepository.save(conversation);
 		}
 		return { ok: true, conversation: this.mapConversation(conversation, userId) };
 	}

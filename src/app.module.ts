@@ -28,8 +28,10 @@ import { SavedPost } from './module/post/saved-post.entity';
 import { AiMessage } from './module/ai/ai-message.entity';
 import { BlockedUser } from './module/friendship/blocked-user.entity';
 import { DevAdminSeed } from './dev-admin.seed';
+import { MongoIndexes } from './common/database/mongo-indexes';
 import { AuditLog } from './module/audit-log/audit-log.entity';
 import { SystemSetting } from './module/system-setting/system-setting.entity';
+import { RefreshToken } from './module/auth/refresh-token.entity';
 import * as fs from 'fs';
 
 function buildMariaUrl(): string {
@@ -55,6 +57,17 @@ function assertNotLocalDatabaseInProduction(value: string, key: string) {
   if (/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(value)) {
     throw new Error(`${key} is pointing to a local database while NODE_ENV=production. Configure AWS RDS before deploying.`);
   }
+}
+
+/**
+ * Tự tạo/đổi bảng theo entity. Tiện cho dev nhưng có thể làm mất dữ liệu khi đổi entity,
+ * nên mặc định TẮT ở production. Ghi đè bằng DB_SYNCHRONIZE=true|false.
+ */
+function shouldSynchronizeSchema(): boolean {
+  const flag = String(process.env.DB_SYNCHRONIZE || '').trim().toLowerCase();
+  if (flag === 'true') return true;
+  if (flag === 'false') return false;
+  return process.env.NODE_ENV !== 'production';
 }
 
 function buildMongoUrl(): string {
@@ -100,15 +113,15 @@ function buildMariaSsl() {
       name: 'mariadb',
       type: 'mariadb',
       url: buildMariaUrl(),
-      synchronize: true,
-      entities: [User, Friendship, BlockedUser, Report, AuditLog, SystemSetting, SavedPost],
+      synchronize: shouldSynchronizeSchema(),
+      entities: [User, Friendship, BlockedUser, Report, AuditLog, SystemSetting, SavedPost, RefreshToken],
       ssl: buildMariaSsl(),
     }),
     TypeOrmModule.forRoot({
       name: 'mongodb',
       type: 'mongodb',
       url: buildMongoUrl(),
-      synchronize: true,
+      synchronize: shouldSynchronizeSchema(),
       entities: [Comment, Conversation, Message, Notification, Post, AiMessage, CallLog],
     }),
     AuthModule,
@@ -125,7 +138,7 @@ function buildMariaSsl() {
     SystemSettingModule,
   ],
   controllers: [AppController],
-  providers: [AppService, DevAdminSeed],
+  providers: [AppService, DevAdminSeed, MongoIndexes],
 })
 
 export class AppModule {

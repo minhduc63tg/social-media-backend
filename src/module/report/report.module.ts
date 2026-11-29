@@ -8,12 +8,13 @@ import { User } from "../user/user.entity";
 import { Post } from "../post/post.entity";
 import { Comment } from "../comment/comment.entity";
 import { AuditLog } from "../audit-log/audit-log.entity";
+import { RefreshToken } from "../auth/refresh-token.entity";
 import { Notification } from "../notification/notification.entity";
 import { SystemSettingModule } from "../system-setting/system-setting.module";
 
 
 @Module({
-    imports: [TypeOrmModule.forFeature([Report, User, AuditLog], 'mariadb'), TypeOrmModule.forFeature([Post, Comment, Notification], 'mongodb'), SystemSettingModule],
+    imports: [TypeOrmModule.forFeature([Report, User, AuditLog, RefreshToken], 'mariadb'), TypeOrmModule.forFeature([Post, Comment, Notification], 'mongodb'), SystemSettingModule],
     controllers: [ReportController, AdminModeratorController],
     providers: [ReportService],
     exports: [ReportService],

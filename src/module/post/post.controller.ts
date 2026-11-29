@@ -1,14 +1,16 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from "@nestjs/common";
 import { PostService } from "./post.service";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
+import { OptionalJwtAuthGuard } from "../../common/auth/optional-jwt-auth.guard";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
 
 @Controller('social')
 export class PostController {
     constructor(private readonly postService: PostService) { }
+    @UseGuards(OptionalJwtAuthGuard)
     @Get('feed')
     listFeed(@CurrentUser() user: any, @Query('includeHidden') includeHidden?: string, @Query('limit') limit?: string) {
-        return this.postService.listFeed(user?.id, String(includeHidden || '') === '1', Number(limit || 40));
+        return this.postService.listFeed(user, String(includeHidden || '') === '1', Number(limit || 40));
     }
 
     @UseGuards(JwtAuthGuard)
@@ -23,9 +25,10 @@ export class PostController {
         return this.postService.listSavedPosts(user.id).then((posts) => ({ posts }));
     }
 
+    @UseGuards(OptionalJwtAuthGuard)
     @Get('posts/:postId')
     getFeedPost(@CurrentUser() user: any, @Param('postId') postId: string) {
-        return this.postService.getFeedPost(postId, user?.id);
+        return this.postService.getFeedPost(postId, user);
     }
 
     @UseGuards(JwtAuthGuard)
@@ -82,9 +85,10 @@ export class PostController {
         return this.postService.reactPost(user.id, postId, body?.type || 'like');
     }
 
+    @UseGuards(OptionalJwtAuthGuard)
     @Get('posts/:postId/reactions')
-    listReactions(@Param('postId') postId: string) {
-        return this.postService.listPostReactions(postId);
+    listReactions(@CurrentUser() user: any, @Param('postId') postId: string) {
+        return this.postService.listPostReactions(postId, user);
     }
 
     @UseGuards(JwtAuthGuard)

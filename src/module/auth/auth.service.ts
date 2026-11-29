@@ -4,13 +4,15 @@ import { JwtService } from '@nestjs/jwt';
 import { LoginDto } from './dto/login.dto';
 import { RegisterDto } from './dto/register.dto';
 import { UserStatus } from '../../common/enum/user-status.enum';
-import * as fs from 'fs/promises';
-import * as path from 'path';
 import * as crypto from 'crypto';
 import nodemailer from 'nodemailer';
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import { emitSocialEvent } from '../../common/socket/chat-socket';
+import { emitSocialEvent, revokeChatUserSessions } from '../../common/socket/chat-socket';
+import { assertPasswordPolicy } from '../../common/auth/password-policy';
+import { isAccountUsable } from '../../common/auth/account-status';
 import { SystemSettingService } from '../system-setting/system-setting.service';
+import { getAccessTokenSecret, getRefreshTokenSecret } from '../../common/auth/jwt-secrets';
+import { storeUpload } from '../../common/storage/storage';
+import { assertMediaUpload, buildMediaFileName, decodeBase64Upload, UPLOAD_LIMITS } from '../../common/storage/upload-policy';
 
 type PairingState = {
   pairingId: number;
@@ -26,7 +28,10 @@ type PairingState = {
 type OtpCacheEntry = {
     codeHash: string;
     expiresAt: number;
+    attempts: number;
 };
+
+const MAX_OTP_ATTEMPTS = 5;
 
 @Injectable()
 export class AuthService {
@@ -85,12 +90,12 @@ export class AuthService {
     }
 
     private createNumericCode(length = 6) {
-        return Array.from({ length }, () => Math.floor(Math.random() * 10)).join('');
+        return Array.from({ length }, () => crypto.randomInt(10)).join('');
     }
 
     private createPairingCode(length = 6) {
         const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        return Array.from({ length }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
+        return Array.from({ length }, () => alphabet[crypto.randomInt(alphabet.length)]).join('');
     }
 
     private getGoogleCallbackUrl() {
@@ -132,7 +137,8 @@ export class AuthService {
     private async assertRateAllowed(scope: string, identifier: string, maxAttempts = 10) {
         const { rateLimit } = await this.getAuthFlags();
         if (!rateLimit) return;
-        const key = `${scope}:${this.normalizeIdentifier(identifier || 'unknown')}`;
+        // Không validate định dạng ở đây: username (admin/mod) cũng phải đăng nhập được.
+        const key = `${scope}:${String(identifier || 'unknown').trim().toLowerCase()}`;
         const now = Date.now();
         const row = AuthService.rateCache.get(key);
         if (!row || row.resetAt <= now) {
@@ -272,7 +278,7 @@ export class AuthService {
     }
 
     private hashOtp(identifier: string, purpose: 'verify' | 'reset', code: string) {
-        const secret = process.env.OTP_CACHE_SECRET || process.env.JWT_ACCESS_SECRET || 'secretKey';
+        const secret = process.env.OTP_CACHE_SECRET || getAccessTokenSecret();
         return crypto
             .createHmac('sha256', secret)
             .update(`${purpose}:${identifier}:${code}`)
@@ -291,6 +297,7 @@ export class AuthService {
         AuthService.otpCache.set(this.getOtpCacheKey(identifier, purpose), {
             codeHash: this.hashOtp(identifier, purpose, code),
             expiresAt: expiresAt.getTime(),
+            attempts: 0,
         });
     }
 
@@ -298,15 +305,31 @@ export class AuthService {
         const key = this.getOtpCacheKey(identifier, purpose);
         const row = AuthService.otpCache.get(key);
         if (!row) return false;
-        AuthService.otpCache.delete(key);
-        if (row.expiresAt <= Date.now()) return false;
+        if (row.expiresAt <= Date.now()) {
+            AuthService.otpCache.delete(key);
+            return false;
+        }
         const expected = Buffer.from(row.codeHash, 'hex');
         const actual = Buffer.from(this.hashOtp(identifier, purpose, code), 'hex');
-        return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+        const matched = expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+        if (matched) {
+            AuthService.otpCache.delete(key);
+            return true;
+        }
+        // Nhập sai không hủy mã ngay (tránh người khác phá OTP của nạn nhân), nhưng giới hạn số lần thử.
+        row.attempts += 1;
+        if (row.attempts >= MAX_OTP_ATTEMPTS) AuthService.otpCache.delete(key);
+        return false;
     }
 
     private async deleteOtp(identifier: string, purpose: 'verify' | 'reset') {
         AuthService.otpCache.delete(this.getOtpCacheKey(identifier, purpose));
+    }
+
+    private assertAccountUsable(user: any) {
+        if (!isAccountUsable(user)) {
+            throw new UnauthorizedException('Tài khoản không còn khả dụng');
+        }
     }
 
     private async issueTokens(user: any) {
@@ -333,16 +356,20 @@ export class AuthService {
         };
 
         const accessToken = await this.jwtService.signAsync(payload, {
-            secret: process.env.JWT_ACCESS_SECRET || 'secretKey',
+            secret: getAccessTokenSecret(),
             expiresIn: accessExpiresIn as any,
         });
 
-        const refreshToken = await this.jwtService.signAsync(payload, {
-            secret: process.env.JWT_REFRESH_SECRET || 'refreshSecret',
+        // jti ngẫu nhiên để hai lần đăng nhập cùng giây không sinh trùng token.
+        const refreshToken = await this.jwtService.signAsync({ ...payload, jti: crypto.randomUUID() }, {
+            secret: getRefreshTokenSecret(),
             expiresIn: refreshExpiresIn as any,
         });
 
-        await this.userService.updateRefreshToken(user.userId, refreshToken);
+        const decodedRefresh = this.jwtService.decode(refreshToken) as { exp?: number } | null;
+        const refreshExpiresAt = decodedRefresh?.exp ? new Date(decodedRefresh.exp * 1000) : this.addMinutes(7 * 24 * 60);
+        // Mỗi thiết bị một refresh token riêng → đăng nhập máy khác không đá văng máy này.
+        await this.userService.storeRefreshToken(user.userId, refreshToken, refreshExpiresAt);
 
         return {
             accessToken,
@@ -359,9 +386,16 @@ export class AuthService {
 
         const existing = await this.userService.findByEmailOrPhone(email);
         if (existing) {
+            this.assertAccountUsable(existing);
             if (!existing.isVerified) {
-                await this.userService.updateVerificationStatus(existing.userId, true);
-                return this.userService.findOne(existing.userId) || existing;
+                // Tài khoản chưa xác thực có thể do người khác đăng ký trước bằng email này.
+                // Google đã chứng minh quyền sở hữu email → xóa mật khẩu và phiên cũ trước khi xác thực.
+                await this.userService.resetCredentialsForVerifiedOwner(existing.userId);
+                return (await this.userService.findOne(existing.userId)) || existing;
+            }
+            const flags = await this.getAuthFlags();
+            if (flags.maintenance && String(existing.role || '').toUpperCase() !== 'ADMIN') {
+                throw new ForbiddenException('Hệ thống đang bảo trì. Vui lòng quay lại sau.');
             }
             return existing;
         }
@@ -480,12 +514,7 @@ export class AuthService {
             throw new UnauthorizedException('Email/số điện thoại hoặc mật khẩu không chính xác');
         }
 
-        const lockedStatuses = [UserStatus.BLOCKED, UserStatus.HIDDEN, UserStatus.DELETED, UserStatus.LOCKED];
-        const isTempLocked = user.status === UserStatus.TEMP_LOCKED &&
-            (!user.lockedUntil || new Date(user.lockedUntil).getTime() > Date.now());
-        if (lockedStatuses.includes(user.status) || isTempLocked) {
-            throw new UnauthorizedException('Tài khoản không còn khả dụng');
-        }
+        this.assertAccountUsable(user);
 
         const flags = await this.getAuthFlags();
         if (flags.maintenance && String(user.role || '').toUpperCase() !== 'ADMIN') {
@@ -510,6 +539,7 @@ export class AuthService {
         if (!rawIdentifier || !registerDto.password) {
             throw new BadRequestException('Thiếu thông tin đăng ký');
         }
+        assertPasswordPolicy(registerDto.password);
         await this.assertRateAllowed('register', rawIdentifier, 6);
         const flags = await this.getAuthFlags();
         if (!flags.allowRegistration || flags.maintenance) {
@@ -576,6 +606,7 @@ export class AuthService {
 
     async verifyRegistration(body: { emailOrPhone: string; code: string }) {
         const identifier = this.normalizeIdentifier(body?.emailOrPhone);
+        await this.assertRateAllowed('verify-otp', identifier, 10);
         const valid = await this.consumeOtp(identifier, String(body?.code || '').trim(), 'verify');
         if (!valid) {
             throw new BadRequestException('Mã xác thực không hợp lệ hoặc đã hết hạn');
@@ -641,7 +672,7 @@ export class AuthService {
         await this.assertRateAllowed('forgot-password', identifier, 5);
         const user = await this.userService.findByEmailOrPhone(identifier);
         if (!user) {
-            throw new NotFoundException('Tài khoản không tồn tại');
+            return { message: 'Nếu tài khoản tồn tại, mã đặt lại mật khẩu đã được gửi', otpSent: true };
         }
 
         const { exposeDebugCodes } = await this.getAuthFlags();
@@ -677,11 +708,19 @@ export class AuthService {
     async resetPassword(body: { emailOrPhone: string; code: string; newPassword: string }) {
         const identifier = this.normalizeIdentifier(body?.emailOrPhone);
         await this.assertRateAllowed('reset-password', identifier, 5);
+        const newPassword = assertPasswordPolicy(body?.newPassword);
         const valid = await this.consumeOtp(identifier, String(body?.code || '').trim(), 'reset');
         if (!valid) {
             throw new BadRequestException('Mã đặt lại mật khẩu không hợp lệ hoặc đã hết hạn');
         }
-        await this.userService.updatePasswordByIdentifier(identifier, String(body?.newPassword || ''));
+        const user = await this.userService.findByEmailOrPhone(identifier);
+        if (!user) {
+            throw new BadRequestException('Mã đặt lại mật khẩu không hợp lệ hoặc đã hết hạn');
+        }
+        await this.userService.updatePassword(user.userId, newPassword);
+        // Đăng xuất mọi thiết bị đang dùng mật khẩu cũ.
+        await this.userService.updateRefreshToken(user.userId, null);
+        revokeChatUserSessions(user.userId, 'password_reset');
         return { message: 'Đặt lại mật khẩu thành công' };
     }
 
@@ -774,26 +813,6 @@ export class AuthService {
             .slice(0, 120);
     }
 
-    private getS3Config() {
-        const bucket = process.env.AWS_S3_BUCKET || process.env.AWS_BUCKET_NAME || process.env.S3_BUCKET || '';
-        const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'ap-southeast-1';
-        return { bucket, region };
-    }
-
-    private getS3Client() {
-        const { region } = this.getS3Config();
-        return new S3Client({
-            region,
-            credentials: process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
-                ? {
-                    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-                    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-                    sessionToken: process.env.AWS_SESSION_TOKEN || undefined,
-                }
-                : undefined,
-        });
-    }
-
     async getAvatarUploadUrl(actorId: number, body: { fileName: string; contentType: string }) {
         const safeName = this.sanitizeFileName(body?.fileName || `avatar-${Date.now()}.bin`);
         const relative = `/uploads/avatars/${actorId}/${Date.now()}-${safeName}`;
@@ -807,35 +826,14 @@ export class AuthService {
     }
 
     async uploadAvatarBase64(actorId: number, body: { fileName: string; contentType: string; base64Data: string }) {
-        const safeName = this.sanitizeFileName(body?.fileName || `avatar-${Date.now()}.bin`);
-        const outputName = `${Date.now()}-${safeName}`;
-        const base64 = String(body?.base64Data || '').replace(/^data:[^;]+;base64,/, '');
-        const buffer = Buffer.from(base64, 'base64');
-        const contentType = body?.contentType || 'application/octet-stream';
-        const { bucket, region } = this.getS3Config();
-
-        let fileUrl: string;
-        if (bucket) {
-            const key = `uploads/avatars/${actorId}/${outputName}`;
-            try {
-                await this.getS3Client().send(new PutObjectCommand({
-                    Bucket: bucket,
-                    Key: key,
-                    Body: buffer,
-                    ContentType: contentType,
-                }));
-                fileUrl = `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
-            } catch (error) {
-                const detail = error instanceof Error ? error.message : 'Lỗi S3 không xác định';
-                console.error('S3 avatar upload failed:', detail);
-                throw new BadRequestException(`Không thể tải ảnh đại diện lên S3: ${detail}`);
-            }
-        } else {
-            const outputDir = path.join(process.cwd(), 'uploads', 'avatars', String(actorId));
-            await fs.mkdir(outputDir, { recursive: true });
-            await fs.writeFile(path.join(outputDir, outputName), buffer);
-            fileUrl = `/uploads/avatars/${actorId}/${outputName}`;
-        }
+        const { contentType, ext } = assertMediaUpload(body?.contentType, 'image');
+        const buffer = decodeBase64Upload(body?.base64Data, UPLOAD_LIMITS.avatar);
+        const outputName = buildMediaFileName(body?.fileName || 'avatar', ext);
+        const { url: fileUrl } = await storeUpload({
+            key: `uploads/avatars/${actorId}/${outputName}`,
+            buffer,
+            contentType,
+        });
 
         const user = await this.userService.updateProfile(actorId, { avatarUrl: fileUrl });
         emitSocialEvent('user:avatar-updated', {
@@ -850,7 +848,7 @@ export class AuthService {
             mediaUrl: fileUrl,
             fileUrl,
             user: user ? this.userService.toProfile(user) : null,
-            contentType: body?.contentType || 'application/octet-stream',
+            contentType,
         };
     }
 
@@ -888,29 +886,34 @@ export class AuthService {
         let decoded: any;
         try {
             decoded = this.jwtService.verify(refreshToken, {
-                secret: process.env.JWT_REFRESH_SECRET || 'refreshSecret',
+                secret: getRefreshTokenSecret(),
             });
         } catch (_error) {
             throw new UnauthorizedException('Refresh token không hợp lệ');
         }
 
         const user = await this.userService.findOne(decoded.id);
-        if (!user || !user.refreshToken || user.refreshToken !== refreshToken) {
+        // Token chỉ dùng được một lần (xoay vòng): tìm và xóa ngay khi refresh.
+        if (!user || !(await this.userService.consumeRefreshToken(user.userId, refreshToken))) {
             throw new UnauthorizedException('Refresh token không hợp lệ');
         }
-        const lockedStatuses = [UserStatus.BLOCKED, UserStatus.HIDDEN, UserStatus.DELETED, UserStatus.LOCKED];
-        const isTempLocked = user.status === UserStatus.TEMP_LOCKED &&
-            (!user.lockedUntil || new Date(user.lockedUntil).getTime() > Date.now());
-        if (lockedStatuses.includes(user.status) || isTempLocked) {
+        try {
+            this.assertAccountUsable(user);
+        } catch (error) {
             await this.userService.updateRefreshToken(user.userId, null);
-            throw new UnauthorizedException('Tài khoản không còn khả dụng');
+            throw error;
         }
 
         return this.issueTokens(user);
     }
 
-    async logout(userId: number) {
-        await this.userService.updateRefreshToken(userId, null);
+    async logout(userId: number, refreshToken?: string) {
+        // Có refresh token → chỉ đăng xuất thiết bị này; không có → đăng xuất mọi thiết bị.
+        if (refreshToken) {
+            await this.userService.revokeRefreshToken(userId, refreshToken);
+        } else {
+            await this.userService.updateRefreshToken(userId, null);
+        }
         return { message: 'Đăng xuất thành công' };
     }
 
@@ -924,8 +927,12 @@ export class AuthService {
         if (!matched) {
             throw new UnauthorizedException('Mật khẩu hiện tại không chính xác');
         }
+        const nextPassword = assertPasswordPolicy(newPassword);
 
-        await this.userService.updatePassword(userId, newPassword);
-        return { message: 'Đổi mật khẩu thành công' };
+        await this.userService.updatePassword(userId, nextPassword);
+        // Thu hồi phiên của mọi thiết bị, rồi cấp token mới cho thiết bị hiện tại.
+        await this.userService.updateRefreshToken(userId, null);
+        const tokens = await this.issueTokens(user);
+        return { message: 'Đổi mật khẩu thành công', ...tokens };
     }
 }

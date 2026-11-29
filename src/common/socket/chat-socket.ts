@@ -1,5 +1,6 @@
 import { Server, Socket } from "socket.io";
 import * as jwt from "jsonwebtoken";
+import { getAccessTokenSecret } from "../auth/jwt-secrets";
 
 let chatSocketServer: Server | null = null;
 const onlineSocketsByUser = new Map<number, Set<string>>();
@@ -468,41 +469,46 @@ const safe =
       .catch((error) => console.error("[socket] handler error:", error));
   };
 
-export const registerChatSocketHandlers = (server: Server) => {
-  // Xác thực bắt buộc: chỉ chấp nhận JWT hợp lệ của tài khoản còn hoạt động.
-  server.use(async (socket, next) => {
-    const token = extractHandshakeToken(socket);
-    if (!token) return next(new Error("unauthorized"));
+/**
+ * Middleware xác thực socket: chỉ chấp nhận JWT hợp lệ (auth.token hoặc header Authorization)
+ * của tài khoản còn hoạt động. userId lấy từ token, không bao giờ từ payload client.
+ */
+export const authenticateSocket = async (socket: Socket, next: (error?: Error) => void) => {
+  const token = extractHandshakeToken(socket);
+  if (!token) return next(new Error("unauthorized"));
 
-    let userId = 0;
+  let userId = 0;
+  try {
+    const decoded = jwt.verify(token, getAccessTokenSecret(), {
+      algorithms: ["HS256"],
+    }) as { id?: number | string };
+    userId = Number(decoded?.id || 0);
+  } catch {
+    return next(new Error("unauthorized"));
+  }
+  if (!userId) return next(new Error("unauthorized"));
+
+  let info: SocketUserInfo | null = { userId, role: "" };
+  if (socketUserResolver) {
     try {
-      const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET || "secretKey", {
-        algorithms: ["HS256"],
-      }) as { id?: number | string };
-      userId = Number(decoded?.id || 0);
+      info = await socketUserResolver(userId);
     } catch {
-      return next(new Error("unauthorized"));
+      return next(new Error("unavailable"));
     }
-    if (!userId) return next(new Error("unauthorized"));
+    if (!info) return next(new Error("revoked"));
+    // Tài khoản hợp lệ theo DB (ví dụ hết hạn tạm khóa) → bỏ cờ thu hồi cũ.
+    revokedSocketUsers.delete(userId);
+  } else if (revokedSocketUsers.has(userId)) {
+    return next(new Error("revoked"));
+  }
 
-    let info: SocketUserInfo | null = { userId, role: "" };
-    if (socketUserResolver) {
-      try {
-        info = await socketUserResolver(userId);
-      } catch {
-        return next(new Error("unavailable"));
-      }
-      if (!info) return next(new Error("revoked"));
-      // Tài khoản hợp lệ theo DB (ví dụ hết hạn tạm khóa) → bỏ cờ thu hồi cũ.
-      revokedSocketUsers.delete(userId);
-    } else if (revokedSocketUsers.has(userId)) {
-      return next(new Error("revoked"));
-    }
+  socket.data.userId = userId;
+  socket.data.role = String(info.role || "").toUpperCase();
+  next();
+};
 
-    socket.data.userId = userId;
-    socket.data.role = String(info.role || "").toUpperCase();
-    next();
-  });
+export const registerChatSocketHandlers = (server: Server) => {
+  server.use(authenticateSocket);
 
   server.on("connection", (socket) => {
     const userId = resolveSocketUserId(socket);

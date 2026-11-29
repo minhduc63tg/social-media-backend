@@ -1,10 +1,7 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
-import { DeleteObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { ObjectId } from "mongodb";
-import { Repository } from "typeorm";
+import { Like, Repository } from "typeorm";
 import { InjectRepository } from "@nestjs/typeorm";
-import * as fs from "fs";
-import * as path from "path";
 
 import { Post } from "./post.entity";
 import { User } from "../user/user.entity";
@@ -12,7 +9,14 @@ import { Comment } from "../comment/comment.entity";
 import { SavedPost } from "./saved-post.entity";
 import { NotificationService } from "../notification/notification.service";
 import { emitPostEvent, emitSocialEvent } from "../../common/socket/chat-socket";
-import { isUploadKeyUnder, resolveLocalUploadPath, toUploadKey } from "../../common/storage/media-path";
+import { asMongo, escapeRegex } from "../../common/database/mongo-query";
+import { deleteStoredFile, storeUpload } from "../../common/storage/storage";
+import { assertMediaUpload, buildMediaFileName, decodeBase64Upload, UPLOAD_LIMITS } from "../../common/storage/upload-policy";
+
+/** Người xem: object user từ JWT ({ id, role }) hoặc chỉ userId. */
+export type PostViewer = { id?: number; role?: string } | number | null | undefined;
+
+const POST_VISIBILITIES = new Set(['public', 'private']);
 
 type AdminPostQuery = {
     q?: string;
@@ -35,58 +39,45 @@ export class PostService {
         private readonly notificationService: NotificationService,
     ) { }
 
+    private normalizeViewer(viewer: PostViewer) {
+        if (typeof viewer === 'number') return { id: viewer, role: '' };
+        return { id: Number(viewer?.id || 0), role: String(viewer?.role || '').toUpperCase() };
+    }
+
+    private isStaffViewer(viewer: PostViewer) {
+        const { role } = this.normalizeViewer(viewer);
+        return role === 'ADMIN' || role === 'MODERATOR';
+    }
+
+    /**
+     * Quy tắc hiển thị bài viết:
+     * - staff: xem mọi bài;
+     * - 'deleted': chỉ staff;
+     * - 'hidden' (bị kiểm duyệt) hoặc 'private': chỉ tác giả;
+     * - 'published' + 'public': mọi người.
+     */
+    canViewPost(row: any, viewer: PostViewer) {
+        if (!row) return false;
+        if (this.isStaffViewer(viewer)) return true;
+        const { id } = this.normalizeViewer(viewer);
+        const isAuthor = Boolean(id) && Number(row.authorId) === id;
+        const status = String(row.status || 'published');
+        if (status === 'deleted') return false;
+        if (status !== 'published') return isAuthor;
+        if (String(row.visibility || 'public') === 'private') return isAuthor;
+        return true;
+    }
+
+    private normalizeVisibility(value: unknown, fallback = 'public') {
+        const raw = String(value || fallback).toLowerCase();
+        if (!POST_VISIBILITIES.has(raw)) throw new BadRequestException('Chế độ hiển thị không hợp lệ');
+        return raw;
+    }
+
     private assertAdmin(actor: any) {
         if (String(actor?.role || '').toLowerCase() !== 'admin') {
             throw new ForbiddenException('Chỉ admin mới có quyền truy cập');
         }
-    }
-
-    private getS3Config() {
-        const bucket = process.env.AWS_S3_BUCKET || process.env.AWS_BUCKET_NAME || process.env.S3_BUCKET || '';
-        const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'ap-southeast-1';
-        return { bucket, region };
-    }
-
-    private getS3Client() {
-        const { region } = this.getS3Config();
-        return new S3Client({
-            region,
-            credentials: process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
-                ? {
-                    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-                    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-                    sessionToken: process.env.AWS_SESSION_TOKEN || undefined,
-                }
-                : undefined,
-        });
-    }
-
-    private safeFileName(name: string) {
-        const ext = path.extname(name || '').slice(0, 24);
-        const base = path.basename(name || 'upload', ext).replace(/[^a-zA-Z0-9-_]/g, '-').slice(0, 64) || 'upload';
-        return `${Date.now()}-${base}${ext}`;
-    }
-
-    private extractS3Key(fileUrl: string | null | undefined) {
-        if (!fileUrl) return null;
-        const { bucket } = this.getS3Config();
-        if (!bucket) return null;
-
-        try {
-            const url = new URL(fileUrl);
-            if (url.hostname === `${bucket}.s3.amazonaws.com` || url.hostname.startsWith(`${bucket}.s3.`)) {
-                return decodeURIComponent(url.pathname.replace(/^\/+/, ''));
-            }
-
-            const pathParts = url.pathname.replace(/^\/+/, '').split('/');
-            if (pathParts[0] === bucket) {
-                return decodeURIComponent(pathParts.slice(1).join('/'));
-            }
-        } catch {
-            return null;
-        }
-
-        return null;
     }
 
     /**
@@ -96,31 +87,18 @@ export class PostService {
     private async deleteMediaUrl(fileUrl: string | null | undefined, ownerId: number, ignorePostId?: string) {
         if (!fileUrl || !ownerId) return;
 
-        const s3Key = this.extractS3Key(fileUrl);
-        const key = toUploadKey(fileUrl, s3Key);
-        if (!isUploadKeyUnder(key, `uploads/posts/${Number(ownerId)}/`)) return;
-
         const sharedRows = await this.postsRepository.find({ where: { mediaUrl: fileUrl } as any });
         const stillReferenced = (sharedRows as any[]).some(
             (item) => String(item._id) !== String(ignorePostId || '') && item.status !== 'deleted',
         );
         if (stillReferenced) return;
 
-        const { bucket } = this.getS3Config();
-        if (s3Key && bucket) {
-            await this.getS3Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key! }));
-            return;
-        }
-
-        const resolved = resolveLocalUploadPath(key!);
-        if (resolved && fs.existsSync(resolved)) {
-            await fs.promises.unlink(resolved).catch(() => undefined);
-        }
+        await deleteStoredFile(fileUrl, `uploads/posts/${Number(ownerId)}/`);
     }
 
     private async toFeedPost(row: any, viewerUserId?: number) {
         const author = await this.usersRepository.findOne({ where: { userId: row.authorId } });
-        const sharedPost = row.sharedPostId ? await this.toSharedPostPreview(row.sharedPostId) : null;
+        const sharedPost = row.sharedPostId ? await this.toSharedPostPreview(row.sharedPostId, viewerUserId) : null;
         return {
             id: String(row._id),
             authorId: row.authorId,
@@ -142,10 +120,10 @@ export class PostService {
         };
     }
 
-    private async toSharedPostPreview(postId: string) {
+    private async toSharedPostPreview(postId: string, viewerUserId?: number) {
         try {
             const original = await this.postsRepository.findOne({ where: { _id: new ObjectId(postId) as any } as any });
-            if (!original || (original as any).status === 'deleted') {
+            if (!original || !this.canViewPost(original, viewerUserId)) {
                 return { id: postId, unavailable: true };
             }
             const author = await this.usersRepository.findOne({ where: { userId: (original as any).authorId } });
@@ -166,31 +144,46 @@ export class PostService {
         }
     }
 
-    async listFeed(viewerUserId?: number, includeHidden = false, limit = 40) {
-        const rows = await this.postsRepository.find({
+    /** Điều kiện Mongo: bài đã đăng, công khai hoặc của chính người xem. */
+    private publishedVisibleFilter(viewerUserId?: number) {
+        return {
+            status: 'published',
+            $or: [
+                { visibility: { $ne: 'private' } },
+                ...(viewerUserId ? [{ authorId: Number(viewerUserId) }] : []),
+            ],
+        };
+    }
+
+    async listFeed(viewer: PostViewer, includeHidden = false, limit = 40) {
+        const viewerUserId = this.normalizeViewer(viewer).id || undefined;
+        // Chỉ staff mới xem được bài ẩn/xóa trong feed.
+        const showHidden = includeHidden && this.isStaffViewer(viewer);
+        // Lọc trong DB rồi mới giới hạn số bài → feed luôn đủ `limit` bài nếu có.
+        const rows = await asMongo(this.postsRepository).find({
+            where: (showHidden ? {} : this.publishedVisibleFilter(viewerUserId)) as any,
             order: { createdAt: 'DESC' },
             take: Math.min(Math.max(Number(limit || 40), 1), 100),
         });
 
         const posts: any[] = [];
         for (const row of rows as any[]) {
-            if (!includeHidden && row.status !== 'published') continue;
             posts.push(await this.toFeedPost(row, viewerUserId));
         }
 
         return { posts };
     }
 
-    async listUserPosts(authorId: number, viewerUserId?: number, limit = 20) {
-        const rows = await this.postsRepository.find({
-            where: { authorId } as any,
+    async listUserPosts(authorId: number, viewer: PostViewer, limit = 20) {
+        const viewerUserId = this.normalizeViewer(viewer).id || undefined;
+        const rows = await asMongo(this.postsRepository).find({
+            where: { authorId: Number(authorId), ...this.publishedVisibleFilter(viewerUserId) } as any,
             order: { createdAt: 'DESC' },
             take: Math.min(Math.max(Number(limit || 20), 1), 100),
         });
 
         const posts: any[] = [];
         for (const row of rows as any[]) {
-            if (row.status !== 'published') continue;
             posts.push(await this.toFeedPost(row, viewerUserId));
         }
 
@@ -202,11 +195,17 @@ export class PostService {
             throw new BadRequestException('Bai viet can co noi dung hoac media');
         }
 
+        const visibility = this.normalizeVisibility(body?.visibility);
+        if (body?.sharedPostId) {
+            // Chỉ được chia sẻ bài mà mình xem được.
+            await this.getViewablePost(String(body.sharedPostId), actorId);
+        }
+
         const row = await this.postsRepository.save(this.postsRepository.create({
             content: body?.content || '',
             mediaUrl: body?.mediaUrl || null,
             sharedPostId: body?.sharedPostId ? String(body.sharedPostId) : null,
-            visibility: body?.visibility || 'public',
+            visibility,
             status: 'published',
             authorId: actorId,
             createdAt: new Date(),
@@ -221,6 +220,9 @@ export class PostService {
     }
 
     async getPostById(postId: string) {
+        if (!ObjectId.isValid(String(postId || ''))) {
+            throw new NotFoundException('Khong tim thay bai viet');
+        }
         const row = await this.postsRepository.findOne({ where: { _id: new ObjectId(postId) as any } as any });
         if (!row) {
             throw new NotFoundException('Khong tim thay bai viet');
@@ -228,37 +230,48 @@ export class PostService {
         return row as any;
     }
 
-    async getFeedPost(postId: string, viewerUserId?: number) {
+    /** Lấy bài và kiểm tra quyền xem; không xem được thì coi như không tồn tại. */
+    async getViewablePost(postId: string, viewer: PostViewer) {
         const row = await this.getPostById(postId);
-        return { post: await this.toFeedPost(row, viewerUserId) };
+        if (!this.canViewPost(row, viewer)) {
+            throw new NotFoundException('Khong tim thay bai viet');
+        }
+        return row;
+    }
+
+    async getFeedPost(postId: string, viewer: PostViewer) {
+        const row = await this.getViewablePost(postId, viewer);
+        return { post: await this.toFeedPost(row, this.normalizeViewer(viewer).id || undefined) };
     }
 
     async listAdminPosts(actor: any, query: AdminPostQuery = {}) {
         this.assertAdmin(actor);
 
-        const normalizedQuery = String(query.q || '').trim().toLowerCase();
+        const keyword = String(query.q || '').trim();
         const normalizedStatus = String(query.status || '').trim().toLowerCase();
         const normalizedVisibility = String(query.visibility || '').trim().toLowerCase();
         const safeLimit = Math.min(Math.max(Number(query.limit || 200), 1), 500);
 
-        const rows = await this.postsRepository.find({ order: { createdAt: 'DESC' } });
+        const where: any = {};
+        if (normalizedStatus) where.status = normalizedStatus;
+        if (normalizedVisibility) where.visibility = normalizedVisibility;
+        if (keyword) {
+            // Tìm theo nội dung hoặc tên tác giả (tên nằm ở MariaDB → lấy danh sách id trước).
+            const authors = await this.usersRepository.find({
+                where: { displayName: Like(`%${keyword}%`) },
+                select: ['userId'],
+                take: 200,
+            });
+            where.$or = [
+                { content: { $regex: escapeRegex(keyword), $options: 'i' } },
+                ...(authors.length ? [{ authorId: { $in: authors.map((u) => u.userId) } }] : []),
+            ];
+        }
+
+        const rows = await asMongo(this.postsRepository).find({ where, order: { createdAt: 'DESC' }, take: safeLimit });
         const posts: any[] = [];
-
         for (const row of rows as any[]) {
-            const post = await this.toFeedPost(row, actor?.id);
-            const matchesStatus = !normalizedStatus || String(post.status || '').toLowerCase() === normalizedStatus;
-            const matchesVisibility = !normalizedVisibility || String(post.visibility || '').toLowerCase() === normalizedVisibility;
-            const matchesQuery = !normalizedQuery ||
-                String(post.content || '').toLowerCase().includes(normalizedQuery) ||
-                String(post.authorName || '').toLowerCase().includes(normalizedQuery);
-
-            if (matchesStatus && matchesVisibility && matchesQuery) {
-                posts.push(post);
-            }
-
-            if (posts.length >= safeLimit) {
-                break;
-            }
+            posts.push(await this.toFeedPost(row, actor?.id));
         }
 
         return { posts };
@@ -291,45 +304,15 @@ export class PostService {
     }
 
     async uploadPostBase64(actorId: number, body: { fileName: string; contentType: string; base64Data: string }) {
-        if (!body?.base64Data) {
-            throw new BadRequestException('Thieu du lieu anh hoac video');
-        }
-
-        const rawBase64 = String(body.base64Data).includes(',')
-            ? String(body.base64Data).split(',').pop() || ''
-            : String(body.base64Data);
-        const buffer = Buffer.from(rawBase64, 'base64');
-        const contentType = body.contentType || 'application/octet-stream';
-        const outputName = this.safeFileName(body.fileName || 'post-media');
-        const { bucket, region } = this.getS3Config();
-
-        if (bucket) {
-            const key = `uploads/posts/${actorId}/${outputName}`;
-            try {
-                await this.getS3Client().send(new PutObjectCommand({
-                    Bucket: bucket,
-                    Key: key,
-                    Body: buffer,
-                    ContentType: contentType,
-                }));
-                return {
-                    message: 'Da tai media bai viet len S3',
-                    mediaUrl: `https://${bucket}.s3.${region}.amazonaws.com/${key}`,
-                };
-            } catch (error) {
-                const detail = error instanceof Error ? error.message : 'Lỗi S3 không xác định';
-                console.error('S3 post upload failed:', detail);
-                throw new BadRequestException(`Không thể tải media bài viết lên S3: ${detail}`);
-            }
-        }
-
-        const outputDir = path.join(process.cwd(), 'uploads', 'posts', String(actorId));
-        await fs.promises.mkdir(outputDir, { recursive: true });
-        await fs.promises.writeFile(path.join(outputDir, outputName), buffer);
-        return {
-            message: 'Da tai media bai viet',
-            mediaUrl: `/uploads/posts/${actorId}/${outputName}`,
-        };
+        const { contentType, ext } = assertMediaUpload(body?.contentType, 'image-video');
+        const buffer = decodeBase64Upload(body?.base64Data, UPLOAD_LIMITS.post);
+        const outputName = buildMediaFileName(body?.fileName || 'post-media', ext);
+        const { url } = await storeUpload({
+            key: `uploads/posts/${actorId}/${outputName}`,
+            buffer,
+            contentType,
+        });
+        return { message: 'Đã tải media bài viết', mediaUrl: url };
     }
 
     async increaseCommentCount(postId: string) {
@@ -364,7 +347,7 @@ export class PostService {
 
         row.content = nextContent;
         row.mediaUrl = nextMedia;
-        row.visibility = body?.visibility || row.visibility || 'public';
+        row.visibility = body?.visibility !== undefined ? this.normalizeVisibility(body.visibility) : row.visibility || 'public';
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
         const post = await this.toFeedPost(row, actorId);
@@ -386,7 +369,7 @@ export class PostService {
     }
 
     async reactPost(actorId: number, postId: string, type: string) {
-        const row = await this.getPostById(postId);
+        const row = await this.getViewablePost(postId, actorId);
         row.reactions = (row.reactions || []).filter((item: any) => Number(item.userId) !== Number(actorId));
         row.reactions.push({ userId: actorId, type: type || 'like', createdAt: new Date() });
         row.updatedAt = new Date();
@@ -418,8 +401,8 @@ export class PostService {
         return { message: 'Da cap nhat tuong tac', post: await this.toFeedPost(row, actorId) };
     }
 
-    async listPostReactions(postId: string) {
-        const row = await this.getPostById(postId);
+    async listPostReactions(postId: string, viewer: PostViewer) {
+        const row = await this.getViewablePost(postId, viewer);
         const reactions: any[] = [];
         for (const reaction of row.reactions || []) {
             const actor = await this.usersRepository.findOne({ where: { userId: Number(reaction.userId) } });
@@ -435,7 +418,7 @@ export class PostService {
     }
 
     async removeReaction(actorId: number, postId: string) {
-        const row = await this.getPostById(postId);
+        const row = await this.getViewablePost(postId, actorId);
         row.reactions = (row.reactions || []).filter((item: any) => Number(item.userId) !== Number(actorId));
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
@@ -466,6 +449,7 @@ export class PostService {
     }
 
     async savePost(userId: number, postId: string): Promise<void> {
+        await this.getViewablePost(postId, userId);
         await this.savedPostsRepository
             .createQueryBuilder()
             .insert()
@@ -488,7 +472,7 @@ export class PostService {
             saved.map(async (s) => {
                 try {
                     const row = await this.postsRepository.findOne({ where: { _id: new ObjectId(s.postId) as any } as any });
-                    if (!row || (row as any).status === 'deleted') return null;
+                    if (!row || !this.canViewPost(row, userId)) return null;
                     return await this.toFeedPost(row, userId);
                 } catch {
                     return null;

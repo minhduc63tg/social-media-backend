@@ -4,14 +4,17 @@ import { UserModule } from '../user/user.module';
 import { JwtModule } from '@nestjs/jwt';
 import { AuthController } from './auth.controller';
 import { SystemSettingModule } from '../system-setting/system-setting.module';
+import { getAccessTokenSecret } from '../../common/auth/jwt-secrets';
 
 @Module({
     imports: [
-        JwtModule.register({
+        JwtModule.registerAsync({
             global: true,
-            secret: "secretKey",
-            signOptions: { expiresIn: '7200s' },
-            verifyOptions: { algorithms: ['HS256'] },
+            useFactory: () => ({
+                secret: getAccessTokenSecret(),
+                signOptions: { expiresIn: '15m' },
+                verifyOptions: { algorithms: ['HS256'] },
+            }),
         }),
         UserModule,
         SystemSettingModule,

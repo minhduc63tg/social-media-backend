@@ -1,6 +1,4 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
-import { DeleteObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { InjectRepository } from "@nestjs/typeorm";
 import { ObjectId } from "mongodb";
 import { Repository } from "typeorm";
@@ -10,10 +8,11 @@ import { UserService } from "../user/user.service";
 import { NotificationService } from "../notification/notification.service";
 import { FriendshipService } from "../friendship/friendship.service";
 import { UserStatus } from "../../common/enum/user-status.enum";
-import * as fs from "fs/promises";
-import * as path from "path";
+import { isAccountUsable } from "../../common/auth/account-status";
 import { emitToConversation } from "../../common/socket/chat-socket";
-import { isUploadKeyUnder, resolveLocalUploadPath, toUploadKey } from "../../common/storage/media-path";
+import { asMongo, escapeRegex, notExpiredFilter, visibleMessagesFilter } from "../../common/database/mongo-query";
+import { createDirectUploadUrl, deleteStoredFile, storeUpload } from "../../common/storage/storage";
+import { decodeBase64Upload, UPLOAD_LIMITS } from "../../common/storage/upload-policy";
 
 @Injectable()
 export class MessageService {
@@ -89,16 +88,15 @@ export class MessageService {
 			updatedAt: row.updatedAt,
 			expiresAt: row.expiresAt || null,
 			isDeleted: Boolean(row.isRecalled),
+			isRecalled: Boolean(row.isRecalled),
+			isPinned: (conversation?.pinnedMessageIds || []).map(String).includes(String(row._id)),
+			replyTo: row.meta?.replyTo || null,
 		};
 	}
 
 	private extractLinks(value: unknown) {
 		const matches = String(value || "").match(/https?:\/\/[^\s<>()]+/gi) || [];
 		return [...new Set(matches.map((item) => item.replace(/[.,!?;:]+$/, "")))];
-	}
-
-	private hasLink(row: any) {
-		return (Array.isArray(row.links) && row.links.length > 0) || this.extractLinks(row.text).length > 0 || row.type === "link";
 	}
 
 	private isVisibleAfterHistoryClear(row: any, conversation: any, actorId: number) {
@@ -121,15 +119,40 @@ export class MessageService {
 		return new Date(createdAt.getTime() + seconds * 1000);
 	}
 
+	/** Điều kiện chung để gửi/chuyển tiếp tin vào một hội thoại: tài khoản còn quyền và không bị chặn (chat 1-1). */
+	private async assertCanPostToConversation(actorId: number, conversation: any) {
+		await this.assertCanSendMessage(actorId);
+		if (conversation?.type === "direct") {
+			const peer = (conversation.members || []).find((member: any) => Number(member.userId) !== Number(actorId));
+			if (peer && await this.friendshipService.isBlockedBetween(actorId, Number(peer.userId))) {
+				throw new ForbiddenException("Không thể gửi tin nhắn vì một trong hai bên đã chặn người còn lại");
+			}
+		}
+	}
+
+	/** Ảnh chụp nội dung tin được trả lời (lưu vào meta.replyTo). Bỏ qua nếu id không hợp lệ hoặc khác hội thoại. */
+	private async buildReplyPreview(replyToId: unknown, conversation: any, actorId: number) {
+		const id = String(replyToId || "").trim();
+		if (!id || !ObjectId.isValid(id)) return null;
+		const target: any = await this.messageRepository.findOne({ where: { _id: new ObjectId(id) as any } });
+		if (!target || String(target.conversationId) !== String(conversation._id)) return null;
+		if ((target.deletedForUserIds || []).some((uid: number) => Number(uid) === Number(actorId))) return null;
+		const mapped = this.mapMessage(target, actorId, conversation);
+		return {
+			id: mapped.id,
+			senderId: mapped.senderId,
+			senderName: mapped.senderName,
+			text: mapped.text,
+			type: mapped.type,
+		};
+	}
+
 	private async assertCanSendMessage(actorId: number) {
 		const user = await this.userService.findOne(actorId);
 		if (!user) {
 			throw new ForbiddenException("Tài khoản không còn khả dụng");
 		}
-		const revokedStatuses = [UserStatus.BLOCKED, UserStatus.HIDDEN, UserStatus.DELETED, UserStatus.LOCKED];
-		const isTempLocked = user.status === UserStatus.TEMP_LOCKED &&
-			(!user.lockedUntil || new Date(user.lockedUntil).getTime() > Date.now());
-		if (revokedStatuses.includes(user.status) || isTempLocked) {
+		if (!isAccountUsable(user)) {
 			throw new ForbiddenException("Tài khoản đang bị khóa nên không thể gửi tin nhắn");
 		}
 		if (user.status === UserStatus.RESTRICTED) {
@@ -156,26 +179,6 @@ export class MessageService {
 		}
 	}
 
-	private matchesFilters(row: any, filters?: { senderId?: number; type?: string; sentDate?: string; q?: string }) {
-		if (filters?.senderId && Number(row.senderId) !== Number(filters.senderId)) return false;
-		if (filters?.q && !String(row.text || "").toLowerCase().includes(String(filters.q).trim().toLowerCase())) return false;
-		if (filters?.type) {
-			const wantedType = String(filters.type).toLowerCase();
-			if (wantedType === "link") {
-				if (!this.hasLink(row)) return false;
-			} else if (String(row.type || "text").toLowerCase() !== wantedType) {
-				return false;
-			}
-		}
-		if (filters?.sentDate) {
-			const actual = new Date(row.createdAt);
-			const expected = new Date(filters.sentDate);
-			if (Number.isNaN(actual.getTime()) || Number.isNaN(expected.getTime())) return false;
-			if (actual.toISOString().slice(0, 10) !== expected.toISOString().slice(0, 10)) return false;
-		}
-		return true;
-	}
-
 	private shouldNotifyMember(member: any) {
 		if (member.notificationsEnabled === false && !member.mutedUntil) return false;
 		if (!member.mutedUntil) return true;
@@ -190,62 +193,12 @@ export class MessageService {
 			.slice(0, 120);
 	}
 
-	private getS3Config() {
-		const bucket = process.env.AWS_S3_BUCKET || process.env.AWS_BUCKET_NAME || process.env.S3_BUCKET || "";
-		const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "ap-southeast-1";
-		return { bucket, region };
-	}
-
-	private getS3Client() {
-		const { region } = this.getS3Config();
-		return new S3Client({
-			region,
-			credentials: process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
-				? {
-					accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-					secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-					sessionToken: process.env.AWS_SESSION_TOKEN || undefined,
-				}
-				: undefined,
-		});
-	}
-
-	private buildS3Url(key: string) {
-		const { bucket, region } = this.getS3Config();
-		return `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
-	}
-
-	private extractS3Key(fileUrl: string | null | undefined) {
-		if (!fileUrl) return null;
-		const { bucket } = this.getS3Config();
-		if (!bucket) return null;
-
-		try {
-			const url = new URL(fileUrl);
-			if (url.hostname === `${bucket}.s3.amazonaws.com` || url.hostname.startsWith(`${bucket}.s3.`)) {
-				return decodeURIComponent(url.pathname.replace(/^\/+/, ""));
-			}
-
-			const pathParts = url.pathname.replace(/^\/+/, "").split("/");
-			if (pathParts[0] === bucket) {
-				return decodeURIComponent(pathParts.slice(1).join("/"));
-			}
-		} catch {
-			return null;
-		}
-
-		return null;
-	}
-
 	/**
 	 * Chỉ xóa file thuộc thư mục của chính hội thoại chứa tin nhắn (`uploads/messages/{conversationId}/`)
 	 * và không còn tin nào khác (ví dụ tin chuyển tiếp) dùng chung.
 	 */
 	private async deleteMediaUrl(fileUrl: string | null | undefined, conversationId: string, ignoreMessageId?: string) {
 		if (!fileUrl || !conversationId) return;
-		const s3Key = this.extractS3Key(fileUrl);
-		const key = toUploadKey(fileUrl, s3Key);
-		if (!isUploadKeyUnder(key, `uploads/messages/${conversationId}/`)) return;
 
 		const sharedRows = await this.messageRepository.find({ where: { mediaUrl: fileUrl } as any });
 		const isStillReferenced = (sharedRows as any[]).some((item) =>
@@ -253,16 +206,30 @@ export class MessageService {
 		);
 		if (isStillReferenced) return;
 
-		const { bucket } = this.getS3Config();
-		if (s3Key && bucket) {
-			await this.getS3Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key! }));
-			return;
-		}
+		await deleteStoredFile(fileUrl, `uploads/messages/${conversationId}/`);
+	}
 
-		const resolved = resolveLocalUploadPath(key!);
-		if (resolved) {
-			await fs.unlink(resolved).catch(() => undefined);
+	/** Điều kiện Mongo cho bộ lọc của màn chat (người gửi, loại tin, ngày gửi, từ khóa). */
+	private buildFacetFilter(filters?: { senderId?: number; type?: string; sentDate?: string; q?: string }) {
+		const and: any[] = [];
+		if (filters?.senderId) and.push({ senderId: Number(filters.senderId) });
+		const keyword = String(filters?.q || "").trim();
+		if (keyword) and.push({ text: { $regex: escapeRegex(keyword), $options: "i" } });
+		const wantedType = String(filters?.type || "").trim().toLowerCase();
+		if (wantedType === "link") {
+			and.push({ $or: [{ type: "link" }, { "links.0": { $exists: true } }, { text: { $regex: "https?://", $options: "i" } }] });
+		} else if (wantedType === "text") {
+			and.push({ $or: [{ type: "text" }, { type: null }] });
+		} else if (wantedType) {
+			and.push({ type: wantedType });
 		}
+		if (filters?.sentDate) {
+			const day = new Date(filters.sentDate);
+			if (Number.isNaN(day.getTime())) return null; // ngày không hợp lệ → không có kết quả (giống trước)
+			const start = new Date(day.toISOString().slice(0, 10) + "T00:00:00.000Z");
+			and.push({ createdAt: { $gte: start, $lt: new Date(start.getTime() + 86_400_000) } });
+		}
+		return and;
 	}
 
 	async listMessages(
@@ -274,35 +241,26 @@ export class MessageService {
 	) {
 		const conversation = await this.conversationService.ensureMembership(conversationId, actorId);
 		await this.hydrateMemberAvatars(conversation);
-		const rows = await this.messageRepository.find({
-			where: { conversationId } as any,
-			order: { createdAt: "DESC" },
-		});
 		const take = Math.min(Math.max(Number(limit || 30), 1), 100);
+		const facets = this.buildFacetFilter(filters);
+		if (!facets) return { messages: [] };
 
-		const visible = rows.filter(
-			(item: any) => !(item.deletedForUserIds || []).some((uid: number) => Number(uid) === Number(actorId)),
-		).filter((item: any) => this.isVisibleAfterHistoryClear(item, conversation, actorId));
-		const active = visible.filter((item: any) => !this.isExpiredMessage(item));
+		const and: any[] = [notExpiredFilter(), ...facets];
+		if (beforeId && ObjectId.isValid(beforeId)) and.push({ _id: { $lt: new ObjectId(beforeId) } });
+		const rows = await asMongo(this.messageRepository).find({
+			where: { ...visibleMessagesFilter(conversation, actorId), $and: and },
+			order: { createdAt: "DESC", _id: "DESC" } as any,
+			take,
+		});
+		await this.markDelivered(rows, conversation, actorId);
 
-		const filtered = beforeId
-			? active.filter((item: any) => String(item._id) < beforeId)
-			: active;
-		const filteredByFacet = filtered.filter((item: any) => this.matchesFilters(item, filters)).slice(0, take);
-		await this.markDelivered(filteredByFacet, conversation, actorId);
-
-		return { messages: filteredByFacet.reverse().map((item) => this.mapMessage(item, actorId, conversation)) };
+		return { messages: rows.reverse().map((item) => this.mapMessage(item, actorId, conversation)) };
 	}
 
 	async sendMessage(actorId: number, conversationId: string, body: any) {
-		await this.assertCanSendMessage(actorId);
 		const conversation = await this.conversationService.ensureMembership(conversationId, actorId);
-		if (conversation.type === "direct") {
-			const peer = (conversation.members || []).find((member: any) => Number(member.userId) !== Number(actorId));
-			if (peer && await this.friendshipService.isBlockedBetween(actorId, Number(peer.userId))) {
-				throw new ForbiddenException("Không thể gửi tin nhắn vì một trong hai bên đã chặn người còn lại");
-			}
-		}
+		await this.assertCanPostToConversation(actorId, conversation);
+		const replyTo = await this.buildReplyPreview(body?.replyToId, conversation, actorId);
 
 		const links = this.extractLinks(body?.text);
 		const requestedType = String(body?.type || "text");
@@ -322,7 +280,11 @@ export class MessageService {
 				fileName: body?.fileName || null,
 				mimeType: body?.mimeType || null,
 				fileSize: body?.fileSize || null,
-				meta: body?.meta || (body?.sticker ? { sticker: body.sticker } : null),
+				meta: (() => {
+					const meta = body?.meta || (body?.sticker ? { sticker: body.sticker } : null);
+					if (!replyTo) return meta;
+					return { ...(meta && typeof meta === "object" ? meta : {}), replyTo };
+				})(),
 				links,
 				reactions: [],
 				createdAt: now,
@@ -364,35 +326,31 @@ export class MessageService {
 	}
 
 	async searchMessages(actorId: number, q: string) {
-		const keyword = String(q || "").trim().toLowerCase();
+		const keyword = String(q || "").trim();
 		if (!keyword) {
 			throw new BadRequestException("Thiếu từ khóa tìm kiếm");
 		}
 
-		const rows = await this.messageRepository.find();
-		const conversationCache = new Map<string, any>();
-		const matched: any[] = [];
+		// Chỉ tìm trong các hội thoại mình là thành viên, lọc và giới hạn ngay trong DB.
+		const conversations = await this.conversationService.listMemberConversations(actorId);
+		if (!conversations.length) return { messages: [] };
+		const byId = new Map(conversations.map((item: any) => [String(item._id), item]));
+		const rows = await asMongo(this.messageRepository).find({
+			where: {
+				conversationId: { $in: [...byId.keys()] },
+				deletedForUserIds: { $ne: Number(actorId) },
+				isRecalled: { $ne: true },
+				text: { $regex: escapeRegex(keyword), $options: "i" },
+				$and: [notExpiredFilter()],
+			},
+			order: { createdAt: "DESC" },
+			take: 50,
+		});
 
-		for (const item of rows as any[]) {
-			let conversation = conversationCache.get(String(item.conversationId));
-			if (!conversation) {
-				conversation = await this.conversationService.ensureMembership(item.conversationId, actorId)
-					.then((result) => {
-						conversationCache.set(String(item.conversationId), result);
-						return result;
-					})
-					.catch(() => null);
-			}
-			const isJoined = Boolean(conversation);
-
-			if (!isJoined) continue;
-			if ((item.deletedForUserIds || []).some((uid: number) => Number(uid) === Number(actorId))) continue;
-			if (this.isExpiredMessage(item)) continue;
-			if (!String(item.text || "").toLowerCase().includes(keyword)) continue;
-			matched.push(this.mapMessage(item, actorId, conversation));
-		}
-
-		return { messages: matched };
+		const messages = (rows as any[])
+			.filter((item) => this.isVisibleAfterHistoryClear(item, byId.get(String(item.conversationId)), actorId))
+			.map((item) => this.mapMessage(item, actorId, byId.get(String(item.conversationId))));
+		return { messages };
 	}
 
 	async reactMessage(actorId: number, messageId: string, type: string) {
@@ -486,6 +444,8 @@ export class MessageService {
 
 		await this.conversationService.ensureMembership(message.conversationId, actorId);
 		const targetConversation = await this.conversationService.ensureMembership(targetConversationId, actorId);
+		await this.assertCanPostToConversation(actorId, targetConversation);
+		const { replyTo: _droppedReply, ...forwardMeta } = (message.meta || {}) as any;
 
 		const now = new Date();
 		const forwarded = await this.messageRepository.save(
@@ -499,7 +459,7 @@ export class MessageService {
 				mimeType: message.mimeType,
 				fileSize: message.fileSize,
 				meta: {
-					...(message.meta || {}),
+					...forwardMeta,
 					forwardedFromMessageId: String(message._id),
 					forwardedFromConversationId: message.conversationId,
 				},
@@ -507,6 +467,7 @@ export class MessageService {
 				links: Array.isArray(message.links) ? message.links : this.extractLinks(message.text),
 				createdAt: now,
 				updatedAt: now,
+				expiresAt: this.getConversationExpiresAt(targetConversation, now),
 				isRecalled: false,
 				deletedForUserIds: [],
 				deliveredTo: [],
@@ -597,62 +558,64 @@ export class MessageService {
 
 	async clearConversationMessages(actorId: number, conversationId: string) {
 		await this.conversationService.clearHistoryCursor(conversationId, actorId);
-		const rows = await this.messageRepository.find({
-			where: { conversationId } as any,
-		});
-
-		for (const row of rows as any[]) {
-			const deletedForUserIds = Array.isArray(row.deletedForUserIds) ? [...row.deletedForUserIds] : [];
-			if (!deletedForUserIds.some((uid) => Number(uid) === Number(actorId))) {
-				deletedForUserIds.push(actorId);
-				row.deletedForUserIds = deletedForUserIds;
-				row.updatedAt = new Date();
-				await this.messageRepository.save(row);
-			}
-		}
+		await asMongo(this.messageRepository).updateMany(
+			{ conversationId, deletedForUserIds: { $ne: Number(actorId) } },
+			{ $push: { deletedForUserIds: Number(actorId) } as any, $set: { updatedAt: new Date() } },
+		);
 
 		return { message: "Đã xóa đoạn chat ở phía bạn" };
 	}
 
 	async markConversationRead(actorId: number, conversationId: string, lastReadMessageId?: string | null) {
 		const conversation = await this.conversationService.ensureMembership(conversationId, actorId);
-		const rows = await this.messageRepository.find({ where: { conversationId } as any });
 		const now = new Date();
-		let effectiveLastId = lastReadMessageId || null;
-		for (const row of rows as any[]) {
-			if (Number(row.senderId) === Number(actorId)) continue;
-			if (!this.isVisibleAfterHistoryClear(row, conversation, actorId)) continue;
-			if (this.isExpiredMessage(row)) continue;
-			const readBy = Array.isArray(row.readBy) ? [...row.readBy] : [];
-			if (!readBy.some((item: any) => Number(item.userId) === Number(actorId))) {
-				readBy.push({ userId: actorId, at: now });
-				row.readBy = readBy;
-				row.updatedAt = now;
-				await this.messageRepository.save(row);
+		const mongo = asMongo(this.messageRepository);
+		// Chỉ lấy id các tin người khác gửi mà mình chưa đọc, rồi cập nhật một lượt.
+		const unread = await mongo.find({
+			where: {
+				...visibleMessagesFilter(conversation, actorId),
+				senderId: { $ne: Number(actorId) },
+				"readBy.userId": { $ne: Number(actorId) },
+				$and: [notExpiredFilter(now)],
+			},
+			select: ["_id"] as any,
+			order: { createdAt: "ASC" },
+		});
+		const ids = (unread as any[]).map((row) => row._id);
+		if (ids.length) {
+			await mongo.updateMany(
+				{ _id: { $in: ids } },
+				{ $push: { readBy: { userId: Number(actorId), at: now } } as any, $set: { updatedAt: now } },
+			);
+			for (const id of ids) {
 				emitToConversation(conversationId, "message:seen", {
 					conversationId,
-					messageId: String(row._id),
+					messageId: String(id),
 					userId: actorId,
 					seenAt: now,
 				});
 			}
-			effectiveLastId = String(row._id);
 		}
+		const effectiveLastId = ids.length ? String(ids[ids.length - 1]) : lastReadMessageId || null;
 		await this.conversationService.setSeen(conversationId, actorId, effectiveLastId);
 		return { message: "Đã cập nhật trạng thái đã xem" };
 	}
 
 	async getSharedConversationContent(actorId: number, conversationId: string) {
 		const conversation = await this.conversationService.ensureMembership(conversationId, actorId);
-		const rows = await this.messageRepository.find({
-			where: { conversationId } as any,
+		// Chỉ lấy tin có media hoặc link (tối đa 300 tin gần nhất).
+		const visible = await asMongo(this.messageRepository).find({
+			where: {
+				...visibleMessagesFilter(conversation, actorId),
+				isRecalled: { $ne: true },
+				$and: [
+					notExpiredFilter(),
+					{ $or: [{ mediaUrl: { $nin: [null, ""] } }, { type: "link" }, { "links.0": { $exists: true } }] },
+				],
+			},
 			order: { createdAt: "DESC" },
+			take: 300,
 		});
-		const visible = rows
-			.filter((item: any) => !item.isRecalled)
-			.filter((item: any) => !this.isExpiredMessage(item))
-			.filter((item: any) => !(item.deletedForUserIds || []).some((uid: number) => Number(uid) === Number(actorId)))
-			.filter((item: any) => this.isVisibleAfterHistoryClear(item, conversation, actorId));
 		const mapped = visible.map((item) => this.mapMessage(item, actorId, conversation));
 		return {
 			photosVideos: mapped.filter((item) => item.type === "image" || item.type === "video"),
@@ -679,8 +642,6 @@ export class MessageService {
 		return { message: "Đã bỏ ghim tin nhắn" };
 	}
 
-	private static readonly MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
-
 	/** Kiểm tra conversationId hợp lệ + người gọi là thành viên trước khi cho upload. */
 	private async assertCanUpload(actorId: number, conversationId: string) {
 		const id = String(conversationId || "").trim();
@@ -695,76 +656,29 @@ export class MessageService {
 	async getMessageUploadUrl(actorId: number, rawConversationId: string, body: any) {
 		const conversationId = await this.assertCanUpload(actorId, rawConversationId);
 		const fileName = this.sanitizeFileName(body?.fileName || `file-${Date.now()}`);
-		const outputName = `${Date.now()}-${fileName}`;
-		const { bucket } = this.getS3Config();
-		if (bucket) {
-			const key = `uploads/messages/${conversationId}/${outputName}`;
-			const command = new PutObjectCommand({
-				Bucket: bucket,
-				Key: key,
-				ContentType: body?.contentType || "application/octet-stream",
-			});
-			return {
-				uploadUrl: await getSignedUrl(this.getS3Client(), command, { expiresIn: 900 }),
-				fileUrl: this.buildS3Url(key),
-				expiresIn: 900,
-				note: "Đã tạo URL tải tệp lên Amazon S3.",
-			};
-		}
-		const relative = `/uploads/messages/${conversationId}/${outputName}`;
-		return {
-			uploadUrl: relative,
-			fileUrl: relative,
-			expiresIn: 900,
-			note: "Đã tạo URL tải tệp lên bộ nhớ cục bộ.",
-		};
+		return createDirectUploadUrl(
+			`uploads/messages/${conversationId}/${Date.now()}-${fileName}`,
+			body?.contentType || "application/octet-stream",
+		);
 	}
 
 	async uploadMessageBase64(actorId: number, rawConversationId: string, body: any) {
 		const conversationId = await this.assertCanUpload(actorId, rawConversationId);
 		const fileName = this.sanitizeFileName(body?.fileName || `file-${Date.now()}.bin`);
-		const outputName = `${Date.now()}-${fileName}`;
-		const base64 = String(body?.base64Data || "").replace(/^data:[^;]+;base64,/, "");
-		const buffer = Buffer.from(base64, "base64");
-		if (!buffer.length) {
-			throw new BadRequestException("Thiếu dữ liệu tệp");
-		}
-		if (buffer.length > MessageService.MAX_UPLOAD_BYTES) {
-			throw new BadRequestException("Tệp vượt quá giới hạn 15MB");
-		}
+		const buffer = decodeBase64Upload(body?.base64Data, UPLOAD_LIMITS.message);
 		const contentType = body?.contentType || "application/octet-stream";
-		const { bucket } = this.getS3Config();
-
-		if (bucket) {
-			const key = `uploads/messages/${conversationId}/${outputName}`;
-			try {
-				await this.getS3Client().send(new PutObjectCommand({
-					Bucket: bucket,
-					Key: key,
-					Body: buffer,
-					ContentType: contentType,
-				}));
-				return {
-					fileUrl: this.buildS3Url(key),
-					contentType,
-					note: "Đã tải tệp lên Amazon S3.",
-				};
-			} catch (error) {
-				const detail = error instanceof Error ? error.message : "Lỗi S3 không xác định";
-				console.error("S3 message upload failed:", detail);
-				throw new BadRequestException(`Không thể tải tệp tin nhắn lên S3: ${detail}`);
-			}
-		}
-
-		const outputDir = path.join(process.cwd(), "uploads", "messages", conversationId);
-		await fs.mkdir(outputDir, { recursive: true });
-		const outputPath = path.join(outputDir, outputName);
-		await fs.writeFile(outputPath, buffer);
-		const fileUrl = `/uploads/messages/${conversationId}/${outputName}`;
-		return {
-			fileUrl,
+		const { url, driver } = await storeUpload({
+			key: `uploads/messages/${conversationId}/${Date.now()}-${fileName}`,
+			buffer,
 			contentType,
-			note: "Đã tải tệp lên bộ nhớ cục bộ.",
+			fileName,
+		});
+		return {
+			fileUrl: url,
+			contentType,
+			fileName,
+			size: buffer.length,
+			note: `Đã tải tệp lên (${driver}).`,
 		};
 	}
 }

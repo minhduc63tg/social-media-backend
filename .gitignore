@@ -2,3 +2,9 @@
 .env.local
 node_modules
 dist
+
+# File người dùng tải lên và log chạy local
+uploads/
+*.log
+*.err
+abc.txt

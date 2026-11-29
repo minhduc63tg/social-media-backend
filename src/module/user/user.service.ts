@@ -6,13 +6,55 @@ import { ILike, In, Repository } from "typeorm";
 import { UserStatus } from "../../common/enum/user-status.enum";
 import { UserRole } from "../../common/enum/user-role.enum";
 import * as bcrypt from 'bcryptjs';
+import { createHash } from 'crypto';
+import { RefreshToken } from "../auth/refresh-token.entity";
 
 @Injectable()
 export class UserService {
     constructor(
         @InjectRepository(User, 'mariadb')
         private readonly usersRepository: Repository<User>,
+        @InjectRepository(RefreshToken, 'mariadb')
+        private readonly refreshTokenRepository: Repository<RefreshToken>,
     ) { }
+
+    private static readonly MAX_SESSIONS_PER_USER = 10;
+
+    private hashRefreshToken(token: string) {
+        return createHash('sha256').update(String(token || '')).digest('hex');
+    }
+
+    /** Lưu refresh token của một thiết bị (chỉ lưu hash); giữ tối đa 10 phiên mới nhất. */
+    async storeRefreshToken(userId: number, token: string, expiresAt: Date): Promise<void> {
+        await this.refreshTokenRepository.save(this.refreshTokenRepository.create({
+            userId,
+            tokenHash: this.hashRefreshToken(token),
+            expiresAt,
+        }));
+        const rows = await this.refreshTokenRepository.find({ where: { userId }, order: { createdAt: 'DESC', id: 'DESC' } });
+        const now = Date.now();
+        const stale = rows.filter((row, index) => index >= UserService.MAX_SESSIONS_PER_USER || new Date(row.expiresAt).getTime() <= now);
+        if (stale.length) await this.refreshTokenRepository.delete(stale.map((row) => row.id));
+    }
+
+    /** Kiểm tra và tiêu thụ refresh token (dùng một lần). Hỗ trợ token cũ lưu ở cột users.refreshToken. */
+    async consumeRefreshToken(userId: number, token: string): Promise<boolean> {
+        const row = await this.refreshTokenRepository.findOne({ where: { userId, tokenHash: this.hashRefreshToken(token) } });
+        if (row) {
+            await this.refreshTokenRepository.delete(row.id);
+            return new Date(row.expiresAt).getTime() > Date.now();
+        }
+        const user = await this.findOne(userId);
+        if (user?.refreshToken && user.refreshToken === token) {
+            await this.usersRepository.update({ userId }, { refreshToken: null });
+            return true;
+        }
+        return false;
+    }
+
+    async revokeRefreshToken(userId: number, token: string): Promise<void> {
+        await this.refreshTokenRepository.delete({ userId, tokenHash: this.hashRefreshToken(token) });
+    }
 
     async findOne(userId: number): Promise<User | null> {
         return this.usersRepository.findOne({ where: { userId } });
@@ -66,8 +108,10 @@ export class UserService {
         }).then((rows) => rows.filter((item) => item.userId !== viewerUserId));
     }
 
+    /** Truyền null để thu hồi toàn bộ phiên đăng nhập của user (mọi thiết bị). */
     async updateRefreshToken(userId: number, refreshToken: string | null): Promise<void> {
         await this.usersRepository.update({ userId }, { refreshToken: refreshToken || null });
+        if (!refreshToken) await this.refreshTokenRepository.delete({ userId });
     }
 
     async updateProfile(userId: number, payload: Partial<Pick<User, 'displayName' | 'avatarUrl' | 'sex' | 'dateOfBirth'>>): Promise<User | null> {
@@ -111,6 +155,12 @@ export class UserService {
             throw new BadRequestException('Tài khoản không tồn tại');
         }
         await this.updatePassword(user.userId, plainPassword);
+    }
+
+    /** Xác thực chủ sở hữu email qua bên thứ ba: xóa mật khẩu và phiên cũ do người khác có thể đã đặt. */
+    async resetCredentialsForVerifiedOwner(userId: number): Promise<void> {
+        await this.usersRepository.update({ userId }, { password: null, refreshToken: null, isVerified: true });
+        await this.refreshTokenRepository.delete({ userId });
     }
 
     async updateVerificationStatus(userId: number, isVerified: boolean): Promise<void> {

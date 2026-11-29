@@ -8,8 +8,14 @@ import { UserStatus } from './common/enum/user-status.enum';
 import { User } from './module/user/user.entity';
 
 const DEFAULT_ADMIN_USERNAME = 'admin';
-const DEFAULT_ADMIN_PASSWORD = 'admin123@';
 
+/**
+ * Tạo tài khoản admin cho môi trường dev. Chỉ chạy khi:
+ * - ENABLE_DEV_ADMIN_SEED=true, và
+ * - NODE_ENV khác production.
+ * Không bao giờ ghi đè tài khoản đã tồn tại (không reset mật khẩu).
+ * Mật khẩu lấy từ DEV_ADMIN_PASSWORD (mặc định admin123@).
+ */
 @Injectable()
 export class DevAdminSeed implements OnApplicationBootstrap {
   private readonly logger = new Logger(DevAdminSeed.name);
@@ -20,30 +26,19 @@ export class DevAdminSeed implements OnApplicationBootstrap {
   ) {}
 
   async onApplicationBootstrap() {
-    if (process.env.NODE_ENV === 'production' || process.env.DISABLE_DEV_ADMIN_SEED === 'true') {
+    if (process.env.NODE_ENV === 'production' || process.env.ENABLE_DEV_ADMIN_SEED !== 'true') {
       return;
     }
 
     try {
       const usersRepository = this.dataSource.getRepository(User);
-      const password = await bcrypt.hash(DEFAULT_ADMIN_PASSWORD, 10);
       const existing = await usersRepository.findOne({ where: { username: DEFAULT_ADMIN_USERNAME } });
-
       if (existing) {
-        await usersRepository.update(
-          { userId: existing.userId },
-          {
-            displayName: 'Quản trị viên',
-            password,
-            role: UserRole.ADMIN,
-            status: UserStatus.ACTIVE,
-            isVerified: true,
-          },
-        );
-        this.logger.log('Đã cập nhật tài khoản quản trị viên mặc định cho môi trường phát triển.');
+        this.logger.log('Tài khoản admin dev đã tồn tại — bỏ qua seed.');
         return;
       }
 
+      const password = await bcrypt.hash(process.env.DEV_ADMIN_PASSWORD || 'admin123@', 10);
       await usersRepository.save(
         usersRepository.create({
           username: DEFAULT_ADMIN_USERNAME,

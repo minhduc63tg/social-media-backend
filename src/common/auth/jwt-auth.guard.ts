@@ -3,7 +3,8 @@ import { JwtService } from '@nestjs/jwt';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { User } from '../../module/user/user.entity';
-import { UserStatus } from '../enum/user-status.enum';
+import { isAccountUsable } from './account-status';
+import { getAccessTokenSecret } from './jwt-secrets';
 
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
@@ -24,7 +25,7 @@ export class JwtAuthGuard implements CanActivate {
     const token = authorization.slice(7).trim();
     try {
       const payload = this.jwtService.verify(token, {
-        secret: process.env.JWT_ACCESS_SECRET || 'secretKey',
+        secret: getAccessTokenSecret(),
       });
       const userId = Number((payload as any)?.id || 0);
       if (!userId) {
@@ -36,10 +37,7 @@ export class JwtAuthGuard implements CanActivate {
         throw new UnauthorizedException('Account not found');
       }
 
-      const revokedStatuses = [UserStatus.BLOCKED, UserStatus.HIDDEN, UserStatus.DELETED, UserStatus.LOCKED];
-      const isTempLocked = user.status === UserStatus.TEMP_LOCKED &&
-        (!user.lockedUntil || new Date(user.lockedUntil).getTime() > Date.now());
-      if (revokedStatuses.includes(user.status) || isTempLocked) {
+      if (!isAccountUsable(user)) {
         throw new UnauthorizedException('Account is not available');
       }
 

@@ -13,10 +13,17 @@ import {
 } from './common/socket/chat-socket';
 import { UserService } from './module/user/user.service';
 import { ConversationService } from './module/conversation/conversation.service';
-import { UserStatus } from './common/enum/user-status.enum';
+import { ValidationPipe } from '@nestjs/common';
+import { isAccountUsable } from './common/auth/account-status';
+import { assertJwtSecretsConfigured } from './common/auth/jwt-secrets';
+import { isInlineSafeFilePath } from './common/storage/upload-policy';
+import { logStorageDriver } from './common/storage/storage';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false });
+  // Chạy sau khi ConfigModule đã nạp .env.
+  assertJwtSecretsConfigured();
+  logStorageDriver();
   const allowedOrigins = (
     process.env.CORS_ORIGINS ||
     process.env.FRONTEND_URL ||
@@ -26,14 +33,33 @@ async function bootstrap() {
     .map((origin) => origin.trim())
     .filter(Boolean);
 
-  app.use(json({ limit: '20mb' }));
-  app.use(urlencoded({ extended: true, limit: '20mb' }));
+  // Tệp tối đa 15MB, mã hóa base64 thành ~20MB + phần JSON khác → để 25MB.
+  app.use(json({ limit: '25mb' }));
+  app.use(urlencoded({ extended: true, limit: '25mb' }));
+  // Chỉ áp dụng cho @Body/@Query có kiểu là class DTO; `body: any` hay kiểu inline không bị ảnh hưởng.
+  app.useGlobalPipes(new ValidationPipe({
+    whitelist: true,
+    transform: true,
+    forbidUnknownValues: false,
+  }));
   app.setGlobalPrefix('api');
   app.enableCors({
     origin: allowedOrigins,
     credentials: true,
   });
-  app.useStaticAssets(join(process.cwd(), 'uploads'), { prefix: '/uploads/' });
+  app.useStaticAssets(join(process.cwd(), 'uploads'), {
+    prefix: '/uploads/',
+    dotfiles: 'deny',
+    index: false,
+    setHeaders: (res, filePath) => {
+      // Không cho trình duyệt đoán kiểu và chạy nội dung tải lên (HTML/SVG/JS) trên origin của API.
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
+      if (!isInlineSafeFilePath(filePath)) {
+        res.setHeader('Content-Disposition', 'attachment');
+      }
+    },
+  });
 
   const io = new Server(app.getHttpServer(), {
     cors: {
@@ -45,13 +71,9 @@ async function bootstrap() {
   });
   const userService = app.get(UserService, { strict: false });
   const conversationService = app.get(ConversationService, { strict: false });
-  const revokedStatuses = [UserStatus.BLOCKED, UserStatus.HIDDEN, UserStatus.DELETED, UserStatus.LOCKED];
   setSocketUserResolver(async (userId) => {
     const user = await userService.findOne(userId);
-    if (!user) return null;
-    const isTempLocked = user.status === UserStatus.TEMP_LOCKED &&
-      (!user.lockedUntil || new Date(user.lockedUntil).getTime() > Date.now());
-    if (revokedStatuses.includes(user.status) || isTempLocked) return null;
+    if (!user || !isAccountUsable(user)) return null;
     return { userId: user.userId, role: String(user.role || '') };
   });
   setMembershipChecker(async (conversationId, userId) => {

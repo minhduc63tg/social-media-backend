@@ -2,14 +2,16 @@ import { Body, Controller, Delete, Get, Param, Post, Query, UseGuards } from "@n
 import { CommentService } from "./comment.service";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
+import { OptionalJwtAuthGuard } from "../../common/auth/optional-jwt-auth.guard";
 
 @Controller('social')
 export class CommentController {
 	constructor(private readonly commentService: CommentService) {}
 
+	@UseGuards(OptionalJwtAuthGuard)
 	@Get('posts/:postId/comments')
 	getFeedComments(@CurrentUser() user: any, @Param('postId') postId: string, @Query('limit') limit?: string, @Query('offset') offset?: string) {
-		return this.commentService.listPostComments(postId, user?.id, Number(limit || 20), Number(offset || 0));
+		return this.commentService.listPostComments(postId, user, Number(limit || 20), Number(offset || 0));
 	}
 
 	@UseGuards(JwtAuthGuard)
@@ -36,9 +38,10 @@ export class CommentController {
 		return this.commentService.reactComment(user.id, commentId, body?.type || 'like');
 	}
 
+	@UseGuards(OptionalJwtAuthGuard)
 	@Get('comments/:commentId/reactions')
-	listFeedCommentReactions(@Param('commentId') commentId: string) {
-		return this.commentService.listCommentReactions(commentId);
+	listFeedCommentReactions(@CurrentUser() user: any, @Param('commentId') commentId: string) {
+		return this.commentService.listCommentReactions(commentId, user);
 	}
 
 	@UseGuards(JwtAuthGuard)
