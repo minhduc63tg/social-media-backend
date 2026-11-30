@@ -16,6 +16,7 @@ import { ReportModule } from './module/report/report.module';
 import { AiModule } from './module/ai/ai.module';
 import { CallModule } from './module/call/call.module';
 import { SystemSettingModule } from './module/system-setting/system-setting.module';
+import { PublicModule } from './module/public/public.module';
 import { CallLog } from './module/call/call-log.entity';
 import { Message } from './module/message/message.entity';
 import { Conversation } from './module/conversation/conversation.entity';
@@ -136,6 +137,7 @@ function buildMariaSsl() {
     AiModule,
     CallModule,
     SystemSettingModule,
+    PublicModule,
   ],
   controllers: [AppController],
   providers: [AppService, DevAdminSeed, MongoIndexes],

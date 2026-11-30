@@ -46,6 +46,10 @@ export class User {
     @Column({ default: true })
     allowFriendRequests: boolean;
 
+    /** Cho phép công cụ tìm kiếm hiển thị hồ sơ (và bài công khai) trên web. */
+    @Column({ default: true })
+    allowSearchIndexing: boolean;
+
     @Column({ default: true })
     notificationMessages: boolean;
 

@@ -39,6 +39,11 @@ export class FriendshipController {
 		return this.friendshipService.deleteFriend(user.id, Number(userId));
 	}
 
+	@Get('blocked-users')
+	listBlocked(@CurrentUser() user: any) {
+		return this.friendshipService.listBlockedUsers(user.id);
+	}
+
 	@Post('users/:userId/block')
 	blockUser(@CurrentUser() user: any, @Param('userId') userId: string) {
 		return this.friendshipService.blockUser(user.id, Number(userId));

@@ -14,6 +14,10 @@ export class Post {
     @Column({ nullable: true })
     sharedPostId: string | null;
 
+    /** Hashtag đã chuẩn hóa (chữ thường, không dấu), tách từ `content` khi tạo/sửa. */
+    @Column({ nullable: true })
+    hashtags: string[];
+
     @Column()
     visibility: string;
 

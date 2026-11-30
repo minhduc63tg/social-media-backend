@@ -58,6 +58,18 @@ export class FriendshipService {
 		return Boolean(row);
 	}
 
+	/** Danh sách người mình đã chặn (màn Cài đặt). */
+	async listBlockedUsers(actorId: number) {
+		const rows = await this.blockedUserRepository.find({ where: { blockerId: actorId } });
+		const users: any[] = [];
+		for (const row of rows) {
+			const user = await this.userService.findOne(Number(row.blockedUserId));
+			if (!user) continue;
+			users.push({ id: user.userId, username: user.username || null, fullName: user.displayName, avatarUrl: user.avatarUrl || null });
+		}
+		return { users };
+	}
+
 	async isBlockedBy(actorId: number, targetUserId: number) {
 		if (!actorId || !targetUserId || actorId === targetUserId) return false;
 		const row = await this.blockedUserRepository.findOne({
@@ -81,6 +93,7 @@ export class FriendshipService {
 			if (!user) continue;
 			friends.push({
 				id: user.userId,
+				username: user.username || null,
 				fullName: user.displayName,
 				email: user.email,
 				phone: user.phone,
@@ -116,6 +129,7 @@ export class FriendshipService {
 			if (!user) continue;
 			requests.push({
 				id: user.userId,
+				username: user.username || null,
 				fullName: user.displayName,
 				avatarUrl: user.avatarUrl,
 				email: user.email,

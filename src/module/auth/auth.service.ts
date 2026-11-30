@@ -411,7 +411,7 @@ export class AuthService {
                 email,
                 password: '',
                 displayName: profile.name || email.split('@')[0],
-                username: `${email.split('@')[0]}_${Date.now()}`,
+                username: undefined,
                 sex: null as any,
                 dateOfBirth: null as any,
                 phone: null as any,
@@ -557,7 +557,8 @@ export class AuthService {
             sex:
                 registerDto.sex ??
                 ({ male: 1, female: 0, other: 2 } as Record<string, number>)[String(registerDto.gender || '')],
-            username: registerDto.username || (isEmail ? normalized.split('@')[0] : `user_${Date.now()}`),
+            // UserService.create sinh username duy nhất từ tên hiển thị nếu client không gửi.
+            username: registerDto.username || undefined,
         };
 
         const { requireEmailVerification, exposeDebugCodes } = flags;

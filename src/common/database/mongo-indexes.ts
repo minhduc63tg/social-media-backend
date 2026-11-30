@@ -27,6 +27,8 @@ const INDEXES: Array<[EntityTarget<ObjectLiteral>, IndexDescription[]]> = [
     { key: { status: 1, createdAt: -1 }, name: 'status_createdAt' },
     { key: { authorId: 1, createdAt: -1 }, name: 'author_createdAt' },
     { key: { mediaUrl: 1 }, name: 'mediaUrl', sparse: true },
+    // Trang hashtag + trending của web (W0).
+    { key: { hashtags: 1, createdAt: -1 }, name: 'hashtags_createdAt' },
   ]],
   [AiMessage, [{ key: { userId: 1, createdAt: -1 }, name: 'user_createdAt' }]],
 ];

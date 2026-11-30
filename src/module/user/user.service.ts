@@ -8,6 +8,12 @@ import { UserRole } from "../../common/enum/user-role.enum";
 import * as bcrypt from 'bcryptjs';
 import { createHash } from 'crypto';
 import { RefreshToken } from "../auth/refresh-token.entity";
+import {
+    RESERVED_USERNAMES,
+    isValidUsernameFormat,
+    normalizeUsernameInput,
+    usernameBaseFrom,
+} from "../../common/utils/slugify";
 
 @Injectable()
 export class UserService {
@@ -75,7 +81,53 @@ export class UserService {
     }
 
     async findOneByUsername(username: string): Promise<User | null> {
-        return this.usersRepository.findOne({ where: { username } });
+        const value = String(username || '').trim();
+        if (!value) return null;
+        // Username lưu chữ thường; vẫn thử nguyên văn cho tài khoản cũ (vd. admin tạo tay).
+        return (await this.usersRepository.findOne({ where: { username: value.toLowerCase() } }))
+            || (value !== value.toLowerCase() ? this.usersRepository.findOne({ where: { username: value } }) : null);
+    }
+
+    /** Username chưa ai dùng (không phân biệt hoa thường), bỏ qua `exceptUserId`. */
+    async isUsernameAvailable(username: string, exceptUserId?: number): Promise<boolean> {
+        const existing = await this.usersRepository.findOne({ where: { username: ILike(username) }, select: ['userId'] });
+        return !existing || (exceptUserId !== undefined && Number(existing.userId) === Number(exceptUserId));
+    }
+
+    /** Sinh username duy nhất từ tên/email: "Nguyễn An" → "nguyenan", trùng thì thêm số. */
+    async generateUniqueUsername(source: string, exceptUserId?: number): Promise<string> {
+        const base = usernameBaseFrom(source);
+        if (await this.isUsernameAvailable(base, exceptUserId)) return base;
+        for (let i = 1; i < 50; i++) {
+            const suffix = String(i < 10 ? i : Math.floor(Math.random() * 9000) + 1000);
+            const candidate = `${base.slice(0, 30 - suffix.length)}${suffix}`;
+            if (await this.isUsernameAvailable(candidate, exceptUserId)) return candidate;
+        }
+        return `${base.slice(0, 20)}${Date.now().toString(36)}`.slice(0, 30);
+    }
+
+    /** Kiểm tra username người dùng tự chọn; trả về dạng đã chuẩn hóa. */
+    assertUsernameAllowed(raw: string): string {
+        const username = String(raw || '').trim().replace(/^@+/, '').toLowerCase();
+        if (!isValidUsernameFormat(username)) {
+            throw new BadRequestException('Username dài 3–30 ký tự, chỉ gồm chữ thường không dấu, số, dấu chấm (.) và gạch dưới (_), không bắt đầu/kết thúc bằng dấu chấm.');
+        }
+        if (RESERVED_USERNAMES.has(username)) {
+            throw new BadRequestException('Username này đã được hệ thống giữ, vui lòng chọn tên khác.');
+        }
+        return username;
+    }
+
+    async changeUsername(userId: number, raw: string): Promise<User> {
+        const username = this.assertUsernameAllowed(raw);
+        const user = await this.findOne(userId);
+        if (!user) throw new BadRequestException('Tài khoản không tồn tại');
+        if (String(user.username || '') === username) return user;
+        if (!(await this.isUsernameAvailable(username, userId))) {
+            throw new BadRequestException('Username đã có người dùng');
+        }
+        await this.usersRepository.update({ userId }, { username });
+        return (await this.findOne(userId))!;
     }
 
     async findOneByEmail(email: string): Promise<User | null> {
@@ -122,7 +174,7 @@ export class UserService {
     async updateSettings(
         userId: number,
         payload: Partial<
-            Pick<User, 'privacyLastSeen' | 'privacyProfilePhoto' | 'allowFriendRequests' | 'notificationMessages' | 'notificationCalls'>
+            Pick<User, 'privacyLastSeen' | 'privacyProfilePhoto' | 'allowFriendRequests' | 'notificationMessages' | 'notificationCalls' | 'allowSearchIndexing'>
         >,
     ): Promise<User | null> {
         const next: any = {};
@@ -190,7 +242,12 @@ export class UserService {
         }
 
         const passwordHash = registerDto.password ? await bcrypt.hash(registerDto.password, 10) : null;
-        const generatedUsername = registerDto.username || `user_${Date.now()}`;
+        // Dùng username client gửi nếu hợp lệ và còn trống; nếu không thì sinh từ tên/email.
+        const requested = normalizeUsernameInput(registerDto.username || '');
+        const generatedUsername = requested && isValidUsernameFormat(requested) && !RESERVED_USERNAMES.has(requested)
+            && await this.isUsernameAvailable(requested)
+            ? requested
+            : await this.generateUniqueUsername(registerDto.displayName || registerDto.fullName || registerDto.email || 'user');
 
         const user = this.usersRepository.create({
             email: registerDto.email,
@@ -214,6 +271,7 @@ export class UserService {
         return {
             id: user.userId,
             username: user.username,
+            allowSearchIndexing: user.allowSearchIndexing !== false,
             email: user.email || null,
             phone: user.phone || null,
             fullName: user.displayName,

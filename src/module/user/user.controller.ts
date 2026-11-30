@@ -8,6 +8,7 @@ import { BlockedUser } from "../friendship/blocked-user.entity";
 import { FriendshipStatus } from "../../common/enum/friendship-status.enum";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
+import { notifyWebRevalidate } from "../../common/utils/web-revalidate";
 
 @Controller('social')
 export class UserController {
@@ -31,9 +32,34 @@ export class UserController {
                 allowFriendRequests: Boolean(profile?.allowFriendRequests),
                 notificationMessages: Boolean(profile?.notificationMessages),
                 notificationCalls: Boolean(profile?.notificationCalls),
+                allowSearchIndexing: profile?.allowSearchIndexing !== false,
                 updatedAt: new Date(),
             },
         };
+    }
+
+    /** Kiểm tra username còn trống (gợi ý khi người dùng gõ). */
+    @UseGuards(JwtAuthGuard)
+    @Get('username/check')
+    async checkUsername(@CurrentUser() user: any, @Query('username') username: string) {
+        try {
+            const normalized = this.userService.assertUsernameAllowed(username);
+            const available = await this.userService.isUsernameAvailable(normalized, Number(user.id));
+            return { username: normalized, valid: true, available };
+        } catch (error) {
+            return { username: String(username || ''), valid: false, available: false, message: error instanceof Error ? error.message : 'Username không hợp lệ' };
+        }
+    }
+
+    @UseGuards(JwtAuthGuard)
+    @Put('username')
+    async changeUsername(@CurrentUser() user: any, @Body() body: { username?: string }) {
+        const before = await this.userService.findOne(Number(user.id));
+        const updated = await this.userService.changeUsername(Number(user.id), String(body?.username || ''));
+        // Làm mới trang hồ sơ cũ (giờ 404) và mới trên web.
+        notifyWebRevalidate({ authorId: updated.userId, username: before?.username || null });
+        notifyWebRevalidate({ authorId: updated.userId, username: updated.username });
+        return { message: 'Đã đổi username', user: this.userService.toProfile(updated) };
     }
 
     @UseGuards(JwtAuthGuard)
@@ -43,6 +69,7 @@ export class UserController {
         return {
             users: users.map((u) => ({
                 userId: u.userId,
+                username: u.username || null,
                 displayName: u.displayName,
                 avatarUrl: u.avatarUrl || null,
                 role: u.role,
@@ -63,6 +90,7 @@ export class UserController {
 
         const userDto = {
             userId: profile.userId,
+            username: profile.username || null,
             displayName: profile.displayName,
             avatarUrl: profile.avatarUrl || null,
             role: profile.role,
@@ -108,6 +136,7 @@ export class UserController {
         return {
             user: {
                 userId: profile.userId,
+                username: profile.username || null,
                 displayName: profile.displayName,
                 avatarUrl: profile.avatarUrl || null,
                 role: profile.role,
@@ -157,9 +186,13 @@ export class UserController {
             allowFriendRequests: body?.allowFriendRequests,
             notificationMessages: body?.notificationMessages,
             notificationCalls: body?.notificationCalls,
+            allowSearchIndexing: body?.allowSearchIndexing,
         });
 
         const updated = await this.userService.findOne(user.id);
+        if (body?.allowSearchIndexing !== undefined || body?.privacyProfilePhoto !== undefined) {
+            notifyWebRevalidate({ authorId: Number(user.id), username: updated?.username || null });
+        }
         return {
             message: 'Cập nhật cài đặt thành công',
             settings: {
@@ -168,6 +201,7 @@ export class UserController {
                 allowFriendRequests: Boolean(updated?.allowFriendRequests),
                 notificationMessages: Boolean(updated?.notificationMessages),
                 notificationCalls: Boolean(updated?.notificationCalls),
+                allowSearchIndexing: updated?.allowSearchIndexing !== false,
                 updatedAt: new Date(),
             },
         };

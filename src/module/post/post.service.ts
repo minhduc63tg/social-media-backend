@@ -12,6 +12,8 @@ import { emitPostEvent, emitSocialEvent } from "../../common/socket/chat-socket"
 import { asMongo, escapeRegex } from "../../common/database/mongo-query";
 import { deleteStoredFile, storeUpload } from "../../common/storage/storage";
 import { assertMediaUpload, buildMediaFileName, decodeBase64Upload, UPLOAD_LIMITS } from "../../common/storage/upload-policy";
+import { extractHashtags, slugify } from "../../common/utils/slugify";
+import { notifyWebRevalidate } from "../../common/utils/web-revalidate";
 
 /** Người xem: object user từ JWT ({ id, role }) hoặc chỉ userId. */
 export type PostViewer = { id?: number; role?: string } | number | null | undefined;
@@ -103,10 +105,13 @@ export class PostService {
             id: String(row._id),
             authorId: row.authorId,
             authorName: author?.displayName || 'Nguoi dung',
+            authorUsername: author?.username || null,
             authorAvatar: author?.avatarUrl || null,
             authorRole: author?.role || 'USER',
             authorAccountStatus: author?.status || 'ACTIVE',
             content: row.content || '',
+            slug: slugify(row.content || ''),
+            hashtags: Array.isArray(row.hashtags) ? row.hashtags : extractHashtags(row.content || ''),
             mediaUrl: row.mediaUrl || null,
             sharedPostId: row.sharedPostId || null,
             sharedPost,
@@ -131,8 +136,10 @@ export class PostService {
                 id: String((original as any)._id),
                 authorId: (original as any).authorId,
                 authorName: author?.displayName || 'Nguoi dung',
+                authorUsername: author?.username || null,
                 authorAvatar: author?.avatarUrl || null,
                 content: (original as any).content || '',
+                slug: slugify((original as any).content || ''),
                 mediaUrl: (original as any).mediaUrl || null,
                 reactionCount: ((original as any).reactions || []).length,
                 commentCount: Number((original as any).commentCount || 0),
@@ -203,6 +210,7 @@ export class PostService {
 
         const row = await this.postsRepository.save(this.postsRepository.create({
             content: body?.content || '',
+            hashtags: extractHashtags(body?.content || ''),
             mediaUrl: body?.mediaUrl || null,
             sharedPostId: body?.sharedPostId ? String(body.sharedPostId) : null,
             visibility,
@@ -287,6 +295,7 @@ export class PostService {
         row.status = nextStatus;
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
+        notifyWebRevalidate({ postId: String(row._id), authorId: Number(row.authorId) });
 
         return { message: 'Đã cập nhật bài viết', post: await this.toFeedPost(row, actor?.id) };
     }
@@ -299,6 +308,7 @@ export class PostService {
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
         emitSocialEvent('post:deleted', { postId, actorId: actor?.id || null });
+        notifyWebRevalidate({ postId, authorId: Number(row.authorId) });
 
         return { message: 'Đã xóa bài viết', post: await this.toFeedPost(row, actor?.id) };
     }
@@ -346,12 +356,14 @@ export class PostService {
         }
 
         row.content = nextContent;
+        row.hashtags = extractHashtags(nextContent);
         row.mediaUrl = nextMedia;
         row.visibility = body?.visibility !== undefined ? this.normalizeVisibility(body.visibility) : row.visibility || 'public';
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
         const post = await this.toFeedPost(row, actorId);
         emitPostEvent('post:updated', post, { post, actorId });
+        notifyWebRevalidate({ postId: String(row._id), authorId: Number(row.authorId) });
         return { message: 'Đã cập nhật bài viết', post };
     }
 
@@ -365,6 +377,7 @@ export class PostService {
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
         emitSocialEvent('post:deleted', { postId, actorId });
+        notifyWebRevalidate({ postId, authorId: Number(row.authorId) });
         return { message: 'Da xoa bai viet' };
     }
 
@@ -445,6 +458,7 @@ export class PostService {
         row.updatedAt = new Date();
         await this.postsRepository.save(row);
         emitPostEvent('post:updated', row, { post: await this.toFeedPost(row), actorId: null });
+        notifyWebRevalidate({ postId: String(row._id), authorId: Number(row.authorId) });
         return row;
     }
 
