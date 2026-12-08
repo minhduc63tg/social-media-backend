@@ -17,6 +17,10 @@ import { Notification } from "../notification/notification.entity";
 import { clearChatUserRevocation, emitPostEvent, emitToStaff, emitToUser, revokeChatUserSessions } from "../../common/socket/chat-socket";
 import { SystemSettingService } from "../system-setting/system-setting.service";
 import { assertPasswordPolicy } from "../../common/auth/password-policy";
+import { Message } from "../message/message.entity";
+import { notifyWebRevalidate } from "../../common/utils/web-revalidate";
+
+const MODERATION_POST_STATUSES = new Set(["published", "hidden", "deleted"]);
 
 function toClientUser(user: any) {
 	const permissions = typeof user?.permissions === 'string'
@@ -84,6 +88,8 @@ export class ReportService {
 		private readonly refreshTokenRepository: Repository<RefreshToken>,
 		@InjectRepository(Notification, 'mongodb')
 		private readonly notificationRepository: Repository<Notification>,
+		@InjectRepository(Message, 'mongodb')
+		private readonly messageRepository: Repository<Message>,
 		private readonly systemSettingService: SystemSettingService,
 	) {}
 
@@ -150,21 +156,50 @@ export class ReportService {
 		}));
 	}
 
-	private async fetchTargetContent(reportType: string, targetId: string): Promise<string | null> {
+	/**
+	 * Đối tượng bị báo cáo (bài viết / bình luận / tin nhắn / người dùng) kèm tác giả,
+	 * để kiểm duyệt viên xem và xử lý ngay người vi phạm. Không trả email/SĐT.
+	 */
+	private async loadReportTarget(reportType: string, targetId: string) {
+		const type = String(reportType || '').toUpperCase();
+		const id = String(targetId || '');
+		const base = { type: type.toLowerCase(), id, exists: false } as any;
 		try {
-			if (!targetId) return null;
-			if (reportType === 'post') {
-				const post = await this.postRepository.findOne({ where: { _id: new ObjectId(targetId) as any } as any });
-				return post?.content || null;
+			let authorId = 0;
+			if (type === 'POST' && ObjectId.isValid(id)) {
+				const post: any = await this.postRepository.findOne({ where: { _id: new ObjectId(id) as any } as any });
+				if (post) {
+					Object.assign(base, { exists: true, content: post.content || '', mediaUrl: post.mediaUrl || null, status: post.status || 'published', visibility: post.visibility || 'public', createdAt: post.createdAt });
+					authorId = Number(post.authorId || 0);
+				}
+			} else if (type === 'COMMENT' && ObjectId.isValid(id)) {
+				const comment: any = await this.commentRepository.findOne({ where: { _id: new ObjectId(id) as any } as any });
+				if (comment) {
+					Object.assign(base, { exists: true, content: comment.content || comment.text || '', mediaUrl: comment.file || null, status: comment.status || 'visible', postId: comment.postId || null, createdAt: comment.createdAt });
+					authorId = Number(comment.userId || 0);
+				}
+			} else if (type === 'MESSAGE' && ObjectId.isValid(id)) {
+				const message: any = await this.messageRepository.findOne({ where: { _id: new ObjectId(id) as any } as any });
+				if (message) {
+					Object.assign(base, { exists: true, content: message.isRecalled ? '(đã thu hồi)' : message.text || '', mediaUrl: message.isRecalled ? null : message.mediaUrl || null, status: message.isRecalled ? 'recalled' : 'visible', createdAt: message.createdAt });
+					authorId = Number(message.senderId || 0);
+				}
+			} else if (type === 'USER' && /^\d+$/.test(id)) {
+				authorId = Number(id);
+				base.exists = true;
 			}
-			if (reportType === 'comment') {
-				const comment = await this.commentRepository.findOne({ where: { _id: new ObjectId(targetId) as any } as any });
-				return (comment as any)?.content || (comment as any)?.text || null;
+			if (authorId) {
+				const author = await this.userRepository.findOne({ where: { userId: authorId } });
+				if (author) {
+					const client = toClientUser(author);
+					base.author = { id: client.id, username: client.username, fullName: client.fullName, avatarUrl: client.avatarUrl, role: client.role, accountStatus: client.accountStatus, warningCount: client.warningCount };
+				}
+				if (type === 'USER' && !author) base.exists = false;
 			}
 		} catch {
-			// targetId may not be a valid ObjectId
+			// targetId không hợp lệ → trả exists: false
 		}
-		return null;
+		return base;
 	}
 
 	private assertAdmin(actor: any) {
@@ -321,11 +356,9 @@ export class ReportService {
 		const report = await this.reportRepository.findOne({ where: { reportId } });
 		if (!report) throw new NotFoundException('Không tìm thấy báo cáo');
 		const [enriched] = await this.enrichReports([report]);
-		const targetContent = await this.fetchTargetContent(
-			String(report.reportType || ''),
-			String(report.targetId || ''),
-		);
-		return { report: { ...enriched, targetContent } };
+		const target = await this.loadReportTarget(String(report.reportType || ''), String(report.targetId || ''));
+		// targetContent giữ cho client cũ (mobile).
+		return { report: { ...enriched, target, targetContent: target.content ?? null } };
 	}
 
 	async reviewReport(actor: any, reportId: number, body: any) {
@@ -371,9 +404,25 @@ export class ReportService {
 			throw new NotFoundException('Không tìm thấy bài viết');
 		}
 
-		(post as any).status = body?.status || 'hidden';
+		const nextStatus = String(body?.status || 'hidden').toLowerCase();
+		if (!MODERATION_POST_STATUSES.has(nextStatus)) {
+			throw new BadRequestException('Trạng thái bài viết không hợp lệ');
+		}
+		const previousStatus = String((post as any).status || 'published');
+		(post as any).status = nextStatus;
 		(post as any).updatedAt = new Date();
 		await this.postRepository.save(post);
+		// Trang công khai (ISR) của bài/tác giả làm mới ngay thay vì chờ 60s.
+		notifyWebRevalidate({ postId, authorId: Number((post as any).authorId || 0) });
+		if (nextStatus !== previousStatus && (post as any).authorId && nextStatus !== 'published') {
+			const reason = body?.resolutionNote || body?.resolution || body?.reason;
+			await this.notifyModerationAction(
+				Number((post as any).authorId),
+				nextStatus === 'deleted' ? 'Bài viết của bạn đã bị gỡ' : 'Bài viết của bạn đã bị ẩn',
+				reason ? `Lý do: ${String(reason).slice(0, 200)}` : 'Bài viết vi phạm tiêu chuẩn cộng đồng.',
+				{ action: `post_${nextStatus}`, postId },
+			);
+		}
 		const author = await this.userRepository.findOne({ where: { userId: Number((post as any).authorId || 0) } });
 		emitPostEvent('post:updated', post as any, {
 			post: {

@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { Friendship } from "./friendship.entity";
@@ -151,8 +151,17 @@ export class FriendshipService {
 			throw new NotFoundException('Người dùng không tồn tại');
 		}
 
+		if (await this.isBlockedBetween(actorId, targetUserId)) {
+			throw new ForbiddenException('Không thể gửi lời mời kết bạn tới người này');
+		}
+
 		const [a, b] = this.key(actorId, targetUserId);
 		let row = await this.friendshipRepository.findOne({ where: { userId1: a, userId2: b } });
+		// Người nhận tắt "Nhận lời mời kết bạn" → chặn lời mời mới (trừ khi chính họ đã mời mình trước).
+		const invitedByTarget = row?.status === FriendshipStatus.PENDING && Number(row.requesterId) === Number(targetUserId);
+		if (target.allowFriendRequests === false && row?.status !== FriendshipStatus.ACCEPTED && !invitedByTarget) {
+			throw new ForbiddenException('Người này không nhận lời mời kết bạn');
+		}
 		if (!row) {
 			row = this.friendshipRepository.create({
 				userId1: a,

@@ -7,6 +7,7 @@ import { UserStatus } from '../../common/enum/user-status.enum';
 import * as crypto from 'crypto';
 import nodemailer from 'nodemailer';
 import { emitSocialEvent, revokeChatUserSessions } from '../../common/socket/chat-socket';
+import { notifyWebRevalidate } from '../../common/utils/web-revalidate';
 import { assertPasswordPolicy } from '../../common/auth/password-policy';
 import { isAccountUsable } from '../../common/auth/account-status';
 import { SystemSettingService } from '../system-setting/system-setting.service';
@@ -837,6 +838,7 @@ export class AuthService {
         });
 
         const user = await this.userService.updateProfile(actorId, { avatarUrl: fileUrl });
+        notifyWebRevalidate({ authorId: actorId, username: user?.username || null });
         emitSocialEvent('user:avatar-updated', {
             userId: actorId,
             avatarUrl: fileUrl,
@@ -862,8 +864,11 @@ export class AuthService {
     }
 
     async updateProfile(userId: number, body: any) {
+        if (body?.fullName !== undefined && !String(body.fullName || '').trim()) {
+            throw new BadRequestException('Tên hiển thị không được để trống');
+        }
         const updated = await this.userService.updateProfile(userId, {
-            displayName: body.fullName,
+            displayName: body.fullName !== undefined ? String(body.fullName).trim().slice(0, 100) : undefined,
             avatarUrl: body.avatarUrl,
             sex: body.gender,
             dateOfBirth: body.dateOfBirth,
@@ -872,6 +877,8 @@ export class AuthService {
         if (!updated) {
             throw new NotFoundException('Tài khoản không tồn tại');
         }
+        // Tên/ảnh xuất hiện trên trang công khai (hồ sơ, bài viết) → làm mới ISR của web.
+        notifyWebRevalidate({ authorId: userId, username: updated.username });
 
         return {
             message: 'Cập nhật hồ sơ thành công',
