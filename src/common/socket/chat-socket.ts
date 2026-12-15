@@ -1,4 +1,5 @@
 import { Server, Socket } from "socket.io";
+import { isPublicVisibility } from "../social/visibility";
 import * as jwt from "jsonwebtoken";
 import { getAccessTokenSecret } from "../auth/jwt-secrets";
 
@@ -22,6 +23,37 @@ let membershipChecker: MembershipChecker | null = null;
 
 export const setSocketUserResolver = (resolver: SocketUserResolver) => {
   socketUserResolver = resolver;
+};
+
+// ── Quyền riêng tư trạng thái hoạt động (privacyLastSeen) ─────────────────────
+/** User đã tắt "Hiện trạng thái hoạt động": không ai (trừ chính họ) thấy online/lần cuối hoạt động. */
+const presenceHiddenUsers = new Set<number>();
+export const setPresenceHidden = (userId: number, hidden: boolean) => {
+  if (hidden) presenceHiddenUsers.add(Number(userId));
+  else presenceHiddenUsers.delete(Number(userId));
+};
+export const isPresenceHidden = (userId: number) => presenceHiddenUsers.has(Number(userId));
+
+/**
+ * Ai được nhận cập nhật trạng thái của một user: bạn bè + người chung hội thoại.
+ * Chưa cấu hình (test) → không phát cho ai (an toàn hơn phát toàn cục như trước).
+ */
+type PresenceAudienceResolver = (userId: number) => Promise<number[]>;
+/** Hai user có chung hội thoại không (để biết có "gọi được" nhau không, kể cả khi ẩn trạng thái). */
+type SharedConversationChecker = (a: number, b: number) => Promise<boolean>;
+/** Ghi lần cuối hoạt động vào DB khi user ngắt hẳn kết nối. */
+type PresencePersister = (userId: number, at: Date) => Promise<void>;
+let presenceAudienceResolver: PresenceAudienceResolver | null = null;
+let sharedConversationChecker: SharedConversationChecker | null = null;
+let presencePersister: PresencePersister | null = null;
+export const setPresenceAudienceResolver = (resolver: PresenceAudienceResolver) => {
+  presenceAudienceResolver = resolver;
+};
+export const setSharedConversationChecker = (checker: SharedConversationChecker) => {
+  sharedConversationChecker = checker;
+};
+export const setPresencePersister = (persister: PresencePersister) => {
+  presencePersister = persister;
 };
 
 export const setMembershipChecker = (checker: MembershipChecker) => {
@@ -170,7 +202,7 @@ export const emitPostEvent = (
 ) => {
   const isPublic =
     String(post?.status || "published") === "published" &&
-    String(post?.visibility || "public") !== "private";
+    isPublicVisibility(post?.visibility);
   if (isPublic) {
     emitSocialEvent(eventName, payload);
     return;
@@ -189,19 +221,49 @@ export const isChatUserOnline = (userId: number) =>
 export const getChatUserLastActiveAt = (userId: number) =>
   lastActiveByUser.get(Number(userId)) || null;
 
+/**
+ * Phát trạng thái hoạt động chỉ tới bạn bè + người chung hội thoại (trước đây phát cho MỌI socket),
+ * và không phát gì nếu user đã tắt "Hiện trạng thái hoạt động".
+ */
 const broadcastPresence = (userId: number, online: boolean) => {
-  chatSocketServer?.emit("presence:updated", {
+  if (!chatSocketServer || isPresenceHidden(userId) || !presenceAudienceResolver) return;
+  const payload = {
     userId,
     online,
     lastActiveAt: (getChatUserLastActiveAt(userId) || new Date()).toISOString(),
-  });
+  };
+  void presenceAudienceResolver(userId)
+    .then((audience) => {
+      const rooms = Array.from(new Set(audience.map(Number).filter((id) => id > 0 && id !== userId))).map((id) => `user:${id}`);
+      if (rooms.length) chatSocketServer?.to(rooms).emit("presence:updated", payload);
+    })
+    .catch(() => undefined);
 };
 
-const getPresencePayload = (userId: number) => ({
-  userId,
-  online: isChatUserOnline(userId),
-  lastActiveAt: (getChatUserLastActiveAt(userId) || new Date()).toISOString(),
-});
+/**
+ * Trả lời presence:check:
+ * - `online`/`lastActiveAt`: để HIỂN THỊ — ẩn nếu mục tiêu tắt trạng thái hoặc người hỏi không phải bạn/người chung hội thoại;
+ * - `reachable`: để GỌI ĐIỆN — mục tiêu đang có kết nối và hai người có chung hội thoại (không lộ thời điểm hoạt động).
+ */
+export const resolvePresenceFor = async (viewerId: number, targetUserId: number) => {
+  const online = isChatUserOnline(targetUserId);
+  if (!targetUserId) return { userId: 0, online: false, lastActiveAt: null, hidden: true, reachable: false };
+  if (viewerId === targetUserId) {
+    return { userId: targetUserId, online, lastActiveAt: (getChatUserLastActiveAt(targetUserId) || new Date()).toISOString(), hidden: false, reachable: online };
+  }
+  const [inAudience, shares] = await Promise.all([
+    presenceAudienceResolver ? presenceAudienceResolver(targetUserId).then((ids) => ids.map(Number).includes(Number(viewerId))) : Promise.resolve(false),
+    sharedConversationChecker ? sharedConversationChecker(viewerId, targetUserId) : Promise.resolve(false),
+  ]);
+  const canSee = inAudience && !isPresenceHidden(targetUserId);
+  return {
+    userId: targetUserId,
+    online: canSee ? online : false,
+    lastActiveAt: canSee ? (getChatUserLastActiveAt(targetUserId) || new Date()).toISOString() : null,
+    hidden: !canSee,
+    reachable: shares && online,
+  };
+};
 
 const extractHandshakeToken = (socket: Socket) => {
   const authToken = String(socket.handshake?.auth?.token || "").trim();
@@ -553,20 +615,10 @@ export const registerChatSocketHandlers = (server: Server) => {
     socket.on("stopTyping", (payload) =>
       relayTypingEvent(socket, payload, false),
     );
-    socket.on("presence:check", (payload, ack) => {
-      const targetUserId = Number(payload?.userId || 0);
-      if (typeof ack === "function") {
-        ack(
-          targetUserId
-            ? getPresencePayload(targetUserId)
-            : {
-                userId: 0,
-                online: false,
-                lastActiveAt: new Date().toISOString(),
-              },
-        );
-      }
-    });
+    socket.on("presence:check", safe(async (payload, ack) => {
+      if (typeof ack !== "function") return;
+      ack(await resolvePresenceFor(userId, Number(payload?.userId || 0)));
+    }));
 
     const relay = (incoming: string, outgoing = incoming) =>
       socket.on(incoming, safe(async (payload) => {
@@ -762,6 +814,7 @@ export const registerChatSocketHandlers = (server: Server) => {
       if (!sockets?.size) {
         onlineSocketsByUser.delete(userId);
         broadcastPresence(userId, false);
+        void presencePersister?.(userId, new Date()).catch(() => undefined);
         // Nếu user đang trong cuộc gọi và rớt kết nối hẳn → báo cho các bên còn lại để tránh kẹt.
         const call = activeCallByUser.get(userId);
         if (call) {

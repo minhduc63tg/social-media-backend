@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from "@nestjs/common";
+import { RateLimit } from '../../common/rate-limit/rate-limit';
 import { MessageService } from "./message.service";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
@@ -32,6 +33,7 @@ export class MessageController {
 		return this.messageService.getSharedConversationContent(user.id, id);
 	}
 
+	@RateLimit('message:send', 120, 60)
 	@Post('conversations/:id/messages')
 	sendMessage(@CurrentUser() user: any, @Param('id') id: string, @Body() body: any) {
 		return this.messageService.sendMessage(user.id, id, body);
@@ -47,6 +49,7 @@ export class MessageController {
 		return this.messageService.getMessageUploadUrl(user.id, id, body);
 	}
 
+	@RateLimit('message:upload', 60, 600)
 	@Post('conversations/:id/messages/upload-base64')
 	uploadMessageBase64(@CurrentUser() user: any, @Param('id') id: string, @Body() body: any) {
 		return this.messageService.uploadMessageBase64(user.id, id, body);

@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from "@nestjs/common";
+import { RateLimit } from '../../common/rate-limit/rate-limit';
 import { PostService } from "./post.service";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
 import { OptionalJwtAuthGuard } from "../../common/auth/optional-jwt-auth.guard";
@@ -14,6 +15,7 @@ export class PostController {
     }
 
     @UseGuards(JwtAuthGuard)
+    @RateLimit('post:create', 20, 600)
     @Post('posts')
     createFeedPost(@CurrentUser() user: any, @Body() body: any) {
         return this.postService.createFeedPost(user.id, body);
@@ -44,6 +46,7 @@ export class PostController {
     }
 
     @UseGuards(JwtAuthGuard)
+    @RateLimit('post:upload', 30, 600)
     @Post('posts/upload-base64')
     uploadPostBase64(@CurrentUser() user: any, @Body() body: any) {
         return this.postService.uploadPostBase64(user.id, body);

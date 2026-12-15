@@ -1,4 +1,5 @@
 import { Controller, Get, Param, ParseIntPipe, Query, Res, UseGuards } from '@nestjs/common';
+import { RateLimit } from '../../common/rate-limit/rate-limit';
 import type { Response } from 'express';
 import { OptionalJwtAuthGuard } from '../../common/auth/optional-jwt-auth.guard';
 import { CurrentUser } from '../../common/auth/current-user.decorator';
@@ -92,6 +93,7 @@ export class PublicController {
     return this.publicService.listHashtagPosts(tag, { page: Number(page), limit: Number(limit), cursor }, user);
   }
 
+  @RateLimit('public:search', 60, 60, 'ip')
   @Get('search')
   async search(
     @CurrentUser() user: any,

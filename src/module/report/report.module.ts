@@ -12,10 +12,11 @@ import { RefreshToken } from "../auth/refresh-token.entity";
 import { Notification } from "../notification/notification.entity";
 import { Message } from "../message/message.entity";
 import { SystemSettingModule } from "../system-setting/system-setting.module";
+import { PushModule } from "../push/push.module";
 
 
 @Module({
-    imports: [TypeOrmModule.forFeature([Report, User, AuditLog, RefreshToken], 'mariadb'), TypeOrmModule.forFeature([Post, Comment, Notification, Message], 'mongodb'), SystemSettingModule],
+    imports: [TypeOrmModule.forFeature([Report, User, AuditLog, RefreshToken], 'mariadb'), TypeOrmModule.forFeature([Post, Comment, Notification, Message], 'mongodb'), SystemSettingModule, PushModule],
     controllers: [ReportController, AdminModeratorController],
     providers: [ReportService],
     exports: [ReportService],

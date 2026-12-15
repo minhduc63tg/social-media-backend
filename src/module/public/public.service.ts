@@ -12,6 +12,7 @@ import { asMongo, escapeRegex } from '../../common/database/mongo-query';
 import { isAccountUsable, REVOKED_ACCOUNT_STATUSES } from '../../common/auth/account-status';
 import { UserStatus } from '../../common/enum/user-status.enum';
 import { extractHashtags, normalizeHashtag, postPathSegment, slugify } from '../../common/utils/slugify';
+import { isPublicVisibility, publicVisibilityFilter } from '../../common/social/visibility';
 
 /** Trường an toàn của tác giả: không bao giờ có email/SĐT/ngày sinh. */
 export type PublicAuthor = {
@@ -100,7 +101,7 @@ export class PublicService {
     const author = authors.get(Number(row.authorId));
     const content = String(row.content || '');
     const id = String(row._id);
-    const isPublic = String(row.status || 'published') === 'published' && String(row.visibility || 'public') !== 'private';
+    const isPublic = String(row.status || 'published') === 'published' && isPublicVisibility(row.visibility);
     const publicAuthor = this.toPublicAuthor(author, Number(row.authorId));
     const viewerId = viewerIdOf(viewer);
     return {
@@ -163,7 +164,7 @@ export class PublicService {
     });
     return {
       status: 'published',
-      visibility: { $ne: 'private' },
+      visibility: publicVisibilityFilter(),
       ...(hiddenAuthors.length ? { authorId: { $nin: hiddenAuthors.map((u) => Number(u.userId)) } } : {}),
       ...extra,
     } as Record<string, any>;
@@ -394,13 +395,14 @@ export class PublicService {
       order: { userId: 'ASC' },
       skip: paging.skip,
       take: paging.limit,
-      select: ['userId', 'username', 'lastActiveAt'],
+      select: ['userId', 'username'],
     });
     return {
       page: paging.page,
       items: rows
         .filter((row) => row.username)
-        .map((row) => ({ username: row.username!, updatedAt: row.lastActiveAt ? iso(row.lastActiveAt) : null })),
+        // Không dùng lastActiveAt làm lastmod: sitemap công khai sẽ lộ thời điểm hoạt động.
+        .map((row) => ({ username: row.username!, updatedAt: null })),
     };
   }
 

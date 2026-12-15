@@ -6,6 +6,7 @@ import { AiService } from "./ai.service";
 import { ChatAnalysisService } from "./chat-analysis.service";
 import { AiMessage } from "./ai-message.entity";
 import { AiProviders } from './ai.provider';
+import { AiTasksService } from './ai-tasks.service';
 
 @Module({
   imports: [ConfigModule, TypeOrmModule.forFeature([AiMessage], 'mongodb')],
@@ -13,7 +14,9 @@ import { AiProviders } from './ai.provider';
   providers: [
     ...AiProviders,
     AiService,
-    ChatAnalysisService],
-  // exports: [AiService, ChatAnalysisService],
+    ChatAnalysisService,
+    AiTasksService],
+  // AiTasksService dùng cho các module khác (kiểm duyệt hỏi ẩn danh, đố vui, catch-up…).
+  exports: [AiTasksService],
 })
 export class AiModule { }

@@ -19,6 +19,7 @@ import { SystemSettingService } from "../system-setting/system-setting.service";
 import { assertPasswordPolicy } from "../../common/auth/password-policy";
 import { Message } from "../message/message.entity";
 import { notifyWebRevalidate } from "../../common/utils/web-revalidate";
+import { PushService } from "../push/push.service";
 
 const MODERATION_POST_STATUSES = new Set(["published", "hidden", "deleted"]);
 
@@ -91,6 +92,7 @@ export class ReportService {
 		@InjectRepository(Message, 'mongodb')
 		private readonly messageRepository: Repository<Message>,
 		private readonly systemSettingService: SystemSettingService,
+		private readonly pushService?: PushService,
 	) {}
 
 	private async notifyModerationAction(userId: number, title: string, body: string, meta: any = {}) {
@@ -227,6 +229,8 @@ export class ReportService {
 
 	private revokeUserSession(userId: number, reason: string) {
 		void this.refreshTokenRepository.delete({ userId }).catch(() => undefined);
+		// Tài khoản bị khóa/xóa: thiết bị cũ không nhận push nữa.
+		void this.pushService?.unregisterAll(userId).catch(() => undefined);
 		revokeChatUserSessions(userId, reason);
 	}
 

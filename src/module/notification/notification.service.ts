@@ -5,12 +5,14 @@ import { Repository } from "typeorm";
 import { Notification } from "./notification.entity";
 import { emitToUser } from "../../common/socket/chat-socket";
 import { asMongo } from "../../common/database/mongo-query";
+import { PushService } from "../push/push.service";
 
 @Injectable()
 export class NotificationService {
 	constructor(
 		@InjectRepository(Notification, 'mongodb')
 		private readonly notificationRepository: Repository<Notification>,
+		private readonly pushService: PushService,
 	) {}
 
 	private toSocketPayload(notification: Notification) {
@@ -49,6 +51,14 @@ export class NotificationService {
 		emitToUser(Number(payload.userId), 'notification:new', {
 			...this.toSocketPayload(notification),
 		});
+		// Push tới app mobile (không chờ, lỗi push không ảnh hưởng thông báo trong app).
+		void this.pushService
+			.notify(Number(payload.userId), payload.type, {
+				title: payload.title,
+				body: payload.body,
+				data: { notificationId: String((notification as any)._id), ...(payload.meta && typeof payload.meta === 'object' ? payload.meta : {}) },
+			})
+			.catch(() => undefined);
 		return notification;
 	}
 

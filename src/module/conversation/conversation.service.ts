@@ -9,7 +9,7 @@ import { Message } from "../message/message.entity";
 import { UserService } from "../user/user.service";
 import { FriendshipService } from "../friendship/friendship.service";
 import { asMongo, notExpiredFilter } from "../../common/database/mongo-query";
-import { emitToConversation, emitToUser, getChatUserLastActiveAt, invalidateConversationMembership, isChatUserOnline, removeFromConversationRoom } from "../../common/socket/chat-socket";
+import { emitToConversation, emitToUser, getChatUserLastActiveAt, invalidateConversationMembership, isChatUserOnline, isPresenceHidden, removeFromConversationRoom } from "../../common/socket/chat-socket";
 
 @Injectable()
 export class ConversationService {
@@ -41,8 +41,10 @@ export class ConversationService {
 	}
 
 	private mapMember(member: any) {
-		const online = isChatUserOnline(Number(member.userId));
-		const lastActiveAt = getChatUserLastActiveAt(Number(member.userId));
+		// Thành viên tắt "Hiện trạng thái hoạt động" → không lộ online/lần cuối hoạt động cho ai.
+		const hidden = isPresenceHidden(Number(member.userId));
+		const online = !hidden && isChatUserOnline(Number(member.userId));
+		const lastActiveAt = hidden ? null : getChatUserLastActiveAt(Number(member.userId));
 		return {
 			userId: Number(member.userId),
 			fullName: member.nickname || member.fullName,
@@ -61,7 +63,7 @@ export class ConversationService {
 			lastReadAt: member.lastReadAt || null,
 			lastReadMessageId: member.lastReadMessageId || null,
 			online,
-			lastActiveAt: lastActiveAt || member.lastActiveAt || null,
+			lastActiveAt: hidden ? null : lastActiveAt || member.lastActiveAt || null,
 		};
 	}
 
@@ -92,7 +94,7 @@ export class ConversationService {
 			isLocked: Boolean(viewerMember?.isLocked),
 			lockedAt: viewerMember?.lockedAt || null,
 			notificationsEnabled: viewerMember?.notificationsEnabled !== false && !this.isMuted(viewerMember),
-			onlineCount: (conversation.members || []).filter((member: any) => isChatUserOnline(Number(member.userId))).length,
+			onlineCount: (conversation.members || []).filter((member: any) => !isPresenceHidden(Number(member.userId)) && isChatUserOnline(Number(member.userId))).length,
 		};
 	}
 
@@ -309,6 +311,22 @@ export class ConversationService {
 
 		conversation.members = normalized;
 		return changed;
+	}
+
+	/** Id mọi người có chung ít nhất một hội thoại với user (dùng cho phạm vi phát trạng thái hoạt động). */
+	async coMemberIds(userId: number): Promise<number[]> {
+		const rows = (await asMongo(this.conversationRepository).find({
+			where: { 'members.userId': Number(userId) } as any,
+			select: ['members'] as any,
+		})) as any[];
+		const ids = new Set<number>();
+		for (const row of rows) for (const m of row.members || []) if (Number(m.userId) !== Number(userId)) ids.add(Number(m.userId));
+		return [...ids];
+	}
+
+	async sharesConversation(a: number, b: number): Promise<boolean> {
+		if (!a || !b) return false;
+		return (await asMongo(this.conversationRepository).count({ 'members.userId': { $all: [Number(a), Number(b)] } } as any)) > 0;
 	}
 
 	/** Các hội thoại mà user là thành viên (lọc trong DB). */

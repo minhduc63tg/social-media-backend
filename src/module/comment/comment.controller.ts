@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Post, Query, UseGuards } from "@nestjs/common";
+import { RateLimit } from '../../common/rate-limit/rate-limit';
 import { CommentService } from "./comment.service";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
@@ -15,18 +16,21 @@ export class CommentController {
 	}
 
 	@UseGuards(JwtAuthGuard)
+	@RateLimit('comment:create', 60, 600)
 	@Post('posts/:postId/comments')
 	createFeedComment(@CurrentUser() user: any, @Param('postId') postId: string, @Body() body: { content: string; parentCommentId?: string | null; imageUrl?: string | null }) {
 		return this.commentService.createComment(user.id, postId, body?.content, body?.parentCommentId, body?.imageUrl);
 	}
 
 	@UseGuards(JwtAuthGuard)
+	@RateLimit('comment:create', 60, 600)
 	@Post('comments/:commentId/replies')
 	createFeedCommentReply(@CurrentUser() user: any, @Param('commentId') commentId: string, @Body() body: { content: string; imageUrl?: string | null }) {
 		return this.commentService.createReply(user.id, commentId, body?.content, body?.imageUrl);
 	}
 
 	@UseGuards(JwtAuthGuard)
+	@RateLimit('comment:upload', 30, 600)
 	@Post('comments/upload-base64')
 	uploadFeedCommentImage(@CurrentUser() user: any, @Body() body: { fileName: string; contentType: string; base64Data: string }) {
 		return this.commentService.uploadCommentBase64(user.id, body);

@@ -3,6 +3,9 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { UserModule } from "./module/user/user.module";
 import { ConfigModule } from '@nestjs/config';
+import { ScheduleModule } from '@nestjs/schedule';
+import { APP_INTERCEPTOR } from '@nestjs/core';
+import { RateLimitInterceptor, RateLimitService } from './common/rate-limit/rate-limit';
 import { AuthModule } from './module/auth/auth.module';
 import { PostModule } from './module/post/post.module';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -33,6 +36,8 @@ import { MongoIndexes } from './common/database/mongo-indexes';
 import { AuditLog } from './module/audit-log/audit-log.entity';
 import { SystemSetting } from './module/system-setting/system-setting.entity';
 import { RefreshToken } from './module/auth/refresh-token.entity';
+import { PushToken } from './module/push/push-token.entity';
+import { PushModule } from './module/push/push.module';
 import * as fs from 'fs';
 
 function buildMariaUrl(): string {
@@ -110,12 +115,14 @@ function buildMariaSsl() {
       isGlobal: true,
       envFilePath: ['.env.local', '.env'],
     }),
+    // Job định kỳ (dọn tin hết hạn; sau này: chuỗi lửa, Khoảnh khắc, Wrapped). Tắt bằng SCHEDULER_ENABLED=false.
+    ScheduleModule.forRoot(),
     TypeOrmModule.forRoot({
       name: 'mariadb',
       type: 'mariadb',
       url: buildMariaUrl(),
       synchronize: shouldSynchronizeSchema(),
-      entities: [User, Friendship, BlockedUser, Report, AuditLog, SystemSetting, SavedPost, RefreshToken],
+      entities: [User, Friendship, BlockedUser, Report, AuditLog, SystemSetting, SavedPost, RefreshToken, PushToken],
       ssl: buildMariaSsl(),
     }),
     TypeOrmModule.forRoot({
@@ -138,9 +145,10 @@ function buildMariaSsl() {
     CallModule,
     SystemSettingModule,
     PublicModule,
+    PushModule,
   ],
   controllers: [AppController],
-  providers: [AppService, DevAdminSeed, MongoIndexes],
+  providers: [AppService, DevAdminSeed, MongoIndexes, RateLimitService, { provide: APP_INTERCEPTOR, useClass: RateLimitInterceptor }],
 })
 
 export class AppModule {

@@ -191,6 +191,12 @@ export class UserService {
         return this.findOne(userId);
     }
 
+    /** User đã tắt "Hiện trạng thái hoạt động" (nạp vào bộ nhớ khi khởi động). */
+    async listPresenceHiddenUserIds(): Promise<number[]> {
+        const rows = await this.usersRepository.find({ where: { privacyLastSeen: false }, select: ['userId'] });
+        return rows.map((r) => Number(r.userId));
+    }
+
     async touchActivity(userId: number): Promise<void> {
         if (!userId) return;
         await this.usersRepository.update({ userId }, { lastActiveAt: new Date() });

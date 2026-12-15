@@ -9,6 +9,7 @@ import { FriendshipStatus } from "../../common/enum/friendship-status.enum";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
 import { notifyWebRevalidate } from "../../common/utils/web-revalidate";
+import { isPresenceHidden, setPresenceHidden } from "../../common/socket/chat-socket";
 
 @Controller('social')
 export class UserController {
@@ -95,7 +96,7 @@ export class UserController {
             avatarUrl: profile.avatarUrl || null,
             role: profile.role,
             isVerified: profile.isVerified,
-            lastActiveAt: profile.lastActiveAt || null,
+            lastActiveAt: isPresenceHidden(profile.userId) && profile.userId !== Number(user.id) ? null : profile.lastActiveAt || null,
         };
 
         if (targetId === currentId) {
@@ -141,7 +142,7 @@ export class UserController {
                 avatarUrl: profile.avatarUrl || null,
                 role: profile.role,
                 isVerified: profile.isVerified,
-                lastActiveAt: profile.lastActiveAt || null,
+                lastActiveAt: isPresenceHidden(profile.userId) && profile.userId !== Number(user.id) ? null : profile.lastActiveAt || null,
             },
         };
     }
@@ -190,6 +191,7 @@ export class UserController {
         });
 
         const updated = await this.userService.findOne(user.id);
+        setPresenceHidden(Number(user.id), updated?.privacyLastSeen === false);
         if (body?.allowSearchIndexing !== undefined || body?.privacyProfilePhoto !== undefined) {
             notifyWebRevalidate({ authorId: Number(user.id), username: updated?.username || null });
         }

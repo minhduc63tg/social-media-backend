@@ -13,6 +13,11 @@ import { emitToConversation } from "../../common/socket/chat-socket";
 import { asMongo, escapeRegex, notExpiredFilter, visibleMessagesFilter } from "../../common/database/mongo-query";
 import { createDirectUploadUrl, deleteStoredFile, storeUpload } from "../../common/storage/storage";
 import { decodeBase64Upload, UPLOAD_LIMITS } from "../../common/storage/upload-policy";
+import { PostService } from "../post/post.service";
+import { isPublicVisibility } from "../../common/social/visibility";
+import { normalizeClientMessage, SYSTEM_MESSAGE_TYPES, type SystemMessageType } from "./message-types";
+
+const MAX_SYSTEM_TEXT = 1000;
 
 @Injectable()
 export class MessageService {
@@ -25,6 +30,7 @@ export class MessageService {
 		private readonly userService: UserService,
 		private readonly notificationService: NotificationService,
 		private readonly friendshipService: FriendshipService,
+		private readonly postService: PostService,
 	) {}
 
 	private async hydrateMemberAvatars(conversation: any) {
@@ -262,12 +268,10 @@ export class MessageService {
 		await this.assertCanPostToConversation(actorId, conversation);
 		const replyTo = await this.buildReplyPreview(body?.replyToId, conversation, actorId);
 
-		const links = this.extractLinks(body?.text);
-		const requestedType = String(body?.type || "text");
-		const type = requestedType === "text" && links.length > 0 && links.join("") === String(body?.text || "").trim() ? "link" : requestedType;
-		if (type === "text" && !String(body?.text || "").trim()) {
-			throw new BadRequestException("Tin nhắn văn bản không được để trống");
-		}
+		const input = normalizeClientMessage(body);
+		const links = this.extractLinks(input.text);
+		const type = input.type === "text" && links.length > 0 && links.join("") === String(input.text || "").trim() ? "link" : input.type;
+		const baseMeta = input.type === "share_post" ? await this.buildSharedPostMeta(String(input.meta?.postId || ""), actorId) : input.meta;
 
 		const now = new Date();
 		const created = await this.messageRepository.save(
@@ -275,16 +279,12 @@ export class MessageService {
 				conversationId,
 				senderId: actorId,
 				type,
-				text: body?.text ? String(body.text).trim() : null,
-				mediaUrl: body?.mediaUrl || null,
-				fileName: body?.fileName || null,
-				mimeType: body?.mimeType || null,
-				fileSize: body?.fileSize || null,
-				meta: (() => {
-					const meta = body?.meta || (body?.sticker ? { sticker: body.sticker } : null);
-					if (!replyTo) return meta;
-					return { ...(meta && typeof meta === "object" ? meta : {}), replyTo };
-				})(),
+				text: input.text,
+				mediaUrl: input.mediaUrl,
+				fileName: input.fileName,
+				mimeType: input.mimeType,
+				fileSize: input.fileSize,
+				meta: replyTo ? { ...(baseMeta || {}), replyTo } : baseMeta,
 				links,
 				reactions: [],
 				createdAt: now,
@@ -323,6 +323,76 @@ export class MessageService {
 		}
 
 		return { message: payload };
+	}
+
+	/**
+	 * Thẻ "chia sẻ bài viết": server tự lấy tác giả/nội dung/ảnh từ bài thật (client không giả được).
+	 * Người gửi phải xem được bài. Bài không công khai (bạn bè/riêng tư) chỉ gửi kèm postId, không gửi nội dung.
+	 */
+	private async buildSharedPostMeta(postId: string, actorId: number) {
+		const post: any = await this.postService.getViewablePost(postId, actorId);
+		const author = await this.userService.findOne(Number(post.authorId));
+		const isPublic = isPublicVisibility(post.visibility) && String(post.status || "published") === "published";
+		return {
+			postId: String(post._id),
+			postAuthor: author?.displayName || "Người dùng",
+			postAuthorUsername: author?.username || null,
+			postContent: isPublic ? String(post.content || "").slice(0, 300) : "",
+			postMediaUrl: isPublic ? post.mediaUrl || "" : "",
+			restricted: !isPublic,
+		};
+	}
+
+	/**
+	 * Tin do hệ thống tạo (thẻ kèo, chia tiền, game, chúc mừng chuỗi lửa…): lưu, cập nhật tin cuối
+	 * của hội thoại và phát `message:new`. Chỉ gọi từ code server — không có endpoint client.
+	 */
+	async postSystemMessage(
+		conversationId: string,
+		input: { type: SystemMessageType; text: string; meta?: Record<string, unknown>; senderId?: number },
+	) {
+		if (!(SYSTEM_MESSAGE_TYPES as readonly string[]).includes(input.type)) {
+			throw new BadRequestException("Loại tin hệ thống không hợp lệ");
+		}
+		const conversation = await this.conversationService.getConversationById(conversationId);
+		if (!conversation) throw new NotFoundException("Không tìm thấy cuộc trò chuyện");
+		const now = new Date();
+		const created = await this.messageRepository.save(
+			this.messageRepository.create({
+				conversationId,
+				senderId: Number(input.senderId || 0),
+				type: input.type,
+				text: String(input.text || "").slice(0, MAX_SYSTEM_TEXT),
+				mediaUrl: null,
+				fileName: null,
+				mimeType: null,
+				fileSize: null,
+				meta: { ...(input.meta || {}), system: true },
+				links: [],
+				reactions: [],
+				createdAt: now,
+				updatedAt: now,
+				expiresAt: this.getConversationExpiresAt(conversation, now),
+				isRecalled: false,
+				deletedForUserIds: [],
+				deliveredTo: [],
+				readBy: [],
+			}),
+		);
+		const payload = this.mapMessage(created, Number(input.senderId || 0), conversation);
+		await this.conversationService.touchLastMessage(conversationId, {
+			id: payload.id,
+			senderId: payload.senderId,
+			senderName: payload.senderName,
+			senderAvatar: payload.senderAvatar,
+			type: payload.type,
+			text: payload.text,
+			mediaUrl: null,
+			createdAt: payload.createdAt,
+			expiresAt: payload.expiresAt || null,
+		});
+		emitToConversation(conversationId, "message:new", payload);
+		return payload;
 	}
 
 	async searchMessages(actorId: number, q: string) {
@@ -443,6 +513,9 @@ export class MessageService {
 		}
 
 		await this.conversationService.ensureMembership(message.conversationId, actorId);
+		if ((SYSTEM_MESSAGE_TYPES as readonly string[]).includes(String(message.type))) {
+			throw new BadRequestException("Không thể chuyển tiếp tin nhắn hệ thống");
+		}
 		const targetConversation = await this.conversationService.ensureMembership(targetConversationId, actorId);
 		await this.assertCanPostToConversation(actorId, targetConversation);
 		const { replyTo: _droppedReply, ...forwardMeta } = (message.meta || {}) as any;

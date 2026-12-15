@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from "@nestjs/common";
+import { RateLimit } from '../../common/rate-limit/rate-limit';
 import { ReportService } from "./report.service";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
 import { RolesGuard } from "../../common/auth/roles.guard";
@@ -10,6 +11,7 @@ import { CurrentUser } from "../../common/auth/current-user.decorator";
 export class ReportController {
 	constructor(private readonly reportService: ReportService) {}
 
+	@RateLimit('report:create', 10, 3600)
 	@Post('reports')
 	submitReport(@CurrentUser() user: any, @Body() body: any) {
 		return this.reportService.submitReport(user.id, body);

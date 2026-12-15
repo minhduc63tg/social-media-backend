@@ -1,4 +1,5 @@
 import { Body, Controller, Post, Get, Req, UseGuards } from "@nestjs/common";
+import { RateLimit } from '../../common/rate-limit/rate-limit';
 import { AiService } from "./ai.service";
 import { ChatAnalysisService } from "./chat-analysis.service";
 import { AiChatDto } from "./dto/ai-chat.dto";
@@ -23,6 +24,7 @@ export class AiController {
 
   // Feature 1: Hỏi đáp tài liệu nội bộ
   @UseGuards(JwtAuthGuard)
+  @RateLimit("ai", 30, 600)
   @Post("support")
   async support(@Body() dto: AiChatDto, @CurrentUser() user: any) {
     return this.aiService.chat(dto, user.id);
@@ -37,6 +39,7 @@ export class AiController {
 
   // Feature 2: Tóm tắt lịch sử nhắn tin
   @UseGuards(JwtAuthGuard)
+  @RateLimit("ai", 30, 600)
   @Post("summarize")
   async summarizeChatContext(@Body() dto: SummarizeChatDto) {
     // Dữ liệu truyền vào từ Frontend có thể sau khi fetch từ MongoDB hoặc
@@ -47,6 +50,7 @@ export class AiController {
   // Feature 3: Gợi ý trả lời nhanh
   // POST /ai/suggest-replies
   @UseGuards(JwtAuthGuard)
+  @RateLimit("ai", 30, 600)
   @Post("suggest-replies")
   async suggestReplies(@Body() dto: SuggestRepliesDto) {
     return this.chatAnalysisService.suggestReplies(
@@ -58,6 +62,7 @@ export class AiController {
   // Feature 4: Phân tích cảm xúc
   // POST /ai/analyze-sentiment
   @UseGuards(JwtAuthGuard)
+  @RateLimit("ai", 30, 600)
   @Post("analyze-sentiment")
   async analyzeSentiment(@Body() dto: AnalyzeSentimentDto) {
     return this.chatAnalysisService.analyzeSentiment(dto.messages);
@@ -65,6 +70,7 @@ export class AiController {
 
   // Thêm endpoint
   @UseGuards(JwtAuthGuard)
+  @RateLimit("ai", 30, 600)
   @Post("translate")
   async translateMessage(@Body() dto: TranslateMessageDto) {
     return this.chatAnalysisService.translateMessage(

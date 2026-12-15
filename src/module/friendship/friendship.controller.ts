@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Post, Query, UseGuards } from "@nestjs/common";
+import { RateLimit } from '../../common/rate-limit/rate-limit';
 import { FriendshipService } from "./friendship.service";
 import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
@@ -24,6 +25,7 @@ export class FriendshipController {
 
 	// GET users/search do UserController xử lý (không trả email/SĐT người lạ).
 
+	@RateLimit('friend:request', 30, 3600)
 	@Post('friends/request')
 	requestFriend(@CurrentUser() user: any, @Body() body: { userId: number }) {
 		return this.friendshipService.requestFriend(user.id, Number(body.userId), user.fullName);

@@ -9,8 +9,13 @@ import {
   registerChatSocketHandlers,
   setChatSocketServer,
   setMembershipChecker,
+  setPresenceAudienceResolver,
+  setPresenceHidden,
+  setPresencePersister,
+  setSharedConversationChecker,
   setSocketUserResolver,
 } from './common/socket/chat-socket';
+import { FriendshipService } from './module/friendship/friendship.service';
 import { UserService } from './module/user/user.service';
 import { ConversationService } from './module/conversation/conversation.service';
 import { ValidationPipe } from '@nestjs/common';
@@ -81,6 +86,18 @@ async function bootstrap() {
     await conversationService.ensureMembership(conversationId, userId);
     return true;
   });
+  // Trạng thái hoạt động: chỉ bạn bè + người chung hội thoại thấy; tôn trọng privacyLastSeen.
+  const friendshipService = app.get(FriendshipService, { strict: false });
+  setPresenceAudienceResolver(async (userId) => {
+    const [friends, coMembers] = await Promise.all([
+      friendshipService.getAcceptedFriendIds(userId),
+      conversationService.coMemberIds(userId),
+    ]);
+    return [...new Set([...friends, ...coMembers])];
+  });
+  setSharedConversationChecker((a, b) => conversationService.sharesConversation(a, b));
+  setPresencePersister((userId) => userService.touchActivity(userId));
+  for (const id of await userService.listPresenceHiddenUserIds()) setPresenceHidden(id, true);
   setChatSocketServer(io);
   registerChatSocketHandlers(io);
 

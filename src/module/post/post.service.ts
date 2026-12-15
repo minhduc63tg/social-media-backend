@@ -13,12 +13,16 @@ import { asMongo, escapeRegex } from "../../common/database/mongo-query";
 import { deleteStoredFile, storeUpload } from "../../common/storage/storage";
 import { assertMediaUpload, buildMediaFileName, decodeBase64Upload, UPLOAD_LIMITS } from "../../common/storage/upload-policy";
 import { extractHashtags, slugify } from "../../common/utils/slugify";
+import { POST_VISIBILITIES as VISIBILITY_LIST, publicVisibilityFilter } from "../../common/social/visibility";
+import { Friendship } from "../friendship/friendship.entity";
+import { FriendshipStatus } from "../../common/enum/friendship-status.enum";
+import { In } from "typeorm";
 import { notifyWebRevalidate } from "../../common/utils/web-revalidate";
 
 /** Người xem: object user từ JWT ({ id, role }) hoặc chỉ userId. */
 export type PostViewer = { id?: number; role?: string } | number | null | undefined;
 
-const POST_VISIBILITIES = new Set(['public', 'private']);
+const POST_VISIBILITIES = new Set<string>(VISIBILITY_LIST);
 
 type AdminPostQuery = {
     q?: string;
@@ -38,6 +42,8 @@ export class PostService {
         private readonly usersRepository: Repository<User>,
         @InjectRepository(SavedPost, 'mariadb')
         private readonly savedPostsRepository: Repository<SavedPost>,
+        @InjectRepository(Friendship, 'mariadb')
+        private readonly friendshipRepository: Repository<Friendship>,
         private readonly notificationService: NotificationService,
     ) { }
 
@@ -52,10 +58,11 @@ export class PostService {
     }
 
     /**
-     * Quy tắc hiển thị bài viết:
+     * Quy tắc hiển thị bài viết (đồng bộ, không tra bạn bè):
      * - staff: xem mọi bài;
      * - 'deleted': chỉ staff;
      * - 'hidden' (bị kiểm duyệt) hoặc 'private': chỉ tác giả;
+     * - 'friends': chỉ tác giả ở hàm này — bạn bè được xét ở canViewPostAsync;
      * - 'published' + 'public': mọi người.
      */
     canViewPost(row: any, viewer: PostViewer) {
@@ -66,8 +73,36 @@ export class PostService {
         const status = String(row.status || 'published');
         if (status === 'deleted') return false;
         if (status !== 'published') return isAuthor;
-        if (String(row.visibility || 'public') === 'private') return isAuthor;
+        const visibility = String(row.visibility || 'public');
+        if (visibility === 'private' || visibility === 'friends') return isAuthor;
         return true;
+    }
+
+    /** Như canViewPost, và bài 'friends' đã đăng thì bạn bè (đã chấp nhận) của tác giả xem được. */
+    async canViewPostAsync(row: any, viewer: PostViewer) {
+        if (this.canViewPost(row, viewer)) return true;
+        const { id } = this.normalizeViewer(viewer);
+        if (!row || !id || String(row.status || 'published') !== 'published' || String(row.visibility) !== 'friends') return false;
+        return this.isAcceptedFriend(id, Number(row.authorId));
+    }
+
+    private async isAcceptedFriend(userA: number, userB: number) {
+        if (!userA || !userB) return false;
+        const [a, b] = userA < userB ? [userA, userB] : [userB, userA];
+        const row = await this.friendshipRepository.findOne({ where: { userId1: a, userId2: b, status: FriendshipStatus.ACCEPTED } });
+        return Boolean(row);
+    }
+
+    private async friendIdsOf(userId?: number): Promise<number[]> {
+        if (!userId) return [];
+        const rows = await this.friendshipRepository.find({
+            where: [
+                { userId1: userId, status: FriendshipStatus.ACCEPTED },
+                { userId2: userId, status: FriendshipStatus.ACCEPTED },
+            ],
+            select: ['userId1', 'userId2'],
+        });
+        return rows.map((row) => (Number(row.userId1) === Number(userId) ? Number(row.userId2) : Number(row.userId1)));
     }
 
     private normalizeVisibility(value: unknown, fallback = 'public') {
@@ -128,7 +163,7 @@ export class PostService {
     private async toSharedPostPreview(postId: string, viewerUserId?: number) {
         try {
             const original = await this.postsRepository.findOne({ where: { _id: new ObjectId(postId) as any } as any });
-            if (!original || !this.canViewPost(original, viewerUserId)) {
+            if (!original || !(await this.canViewPostAsync(original, viewerUserId))) {
                 return { id: postId, unavailable: true };
             }
             const author = await this.usersRepository.findOne({ where: { userId: (original as any).authorId } });
@@ -151,13 +186,14 @@ export class PostService {
         }
     }
 
-    /** Điều kiện Mongo: bài đã đăng, công khai hoặc của chính người xem. */
-    private publishedVisibleFilter(viewerUserId?: number) {
+    /** Điều kiện Mongo: bài đã đăng, công khai, của chính người xem, hoặc 'friends' của bạn bè. */
+    private publishedVisibleFilter(viewerUserId?: number, friendIds: number[] = []) {
         return {
             status: 'published',
             $or: [
-                { visibility: { $ne: 'private' } },
+                { visibility: publicVisibilityFilter() },
                 ...(viewerUserId ? [{ authorId: Number(viewerUserId) }] : []),
+                ...(friendIds.length ? [{ visibility: 'friends', authorId: { $in: friendIds } }] : []),
             ],
         };
     }
@@ -168,7 +204,7 @@ export class PostService {
         const showHidden = includeHidden && this.isStaffViewer(viewer);
         // Lọc trong DB rồi mới giới hạn số bài → feed luôn đủ `limit` bài nếu có.
         const rows = await asMongo(this.postsRepository).find({
-            where: (showHidden ? {} : this.publishedVisibleFilter(viewerUserId)) as any,
+            where: (showHidden ? {} : this.publishedVisibleFilter(viewerUserId, await this.friendIdsOf(viewerUserId))) as any,
             order: { createdAt: 'DESC' },
             take: Math.min(Math.max(Number(limit || 40), 1), 100),
         });
@@ -184,7 +220,7 @@ export class PostService {
     async listUserPosts(authorId: number, viewer: PostViewer, limit = 20) {
         const viewerUserId = this.normalizeViewer(viewer).id || undefined;
         const rows = await asMongo(this.postsRepository).find({
-            where: { authorId: Number(authorId), ...this.publishedVisibleFilter(viewerUserId) } as any,
+            where: { authorId: Number(authorId), ...this.publishedVisibleFilter(viewerUserId, await this.friendIdsOf(viewerUserId)) } as any,
             order: { createdAt: 'DESC' },
             take: Math.min(Math.max(Number(limit || 20), 1), 100),
         });
@@ -241,7 +277,7 @@ export class PostService {
     /** Lấy bài và kiểm tra quyền xem; không xem được thì coi như không tồn tại. */
     async getViewablePost(postId: string, viewer: PostViewer) {
         const row = await this.getPostById(postId);
-        if (!this.canViewPost(row, viewer)) {
+        if (!(await this.canViewPostAsync(row, viewer))) {
             throw new NotFoundException('Khong tim thay bai viet');
         }
         return row;
@@ -486,7 +522,7 @@ export class PostService {
             saved.map(async (s) => {
                 try {
                     const row = await this.postsRepository.findOne({ where: { _id: new ObjectId(s.postId) as any } as any });
-                    if (!row || !this.canViewPost(row, userId)) return null;
+                    if (!row || !(await this.canViewPostAsync(row, userId))) return null;
                     return await this.toFeedPost(row, userId);
                 } catch {
                     return null;

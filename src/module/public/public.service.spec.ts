@@ -23,7 +23,7 @@ const baseUser = {
 /** PostService thật (chỉ dùng canViewPost/getViewablePost) với repository giả. */
 function makeService(opts: { post?: any; user?: any } = {}) {
   const postsRepository: any = { findOne: jest.fn(async () => opts.post ?? null) };
-  const postService = new PostService(postsRepository, null as any, null as any, null as any, null as any);
+  const postService = new PostService(postsRepository, null as any, null as any, null as any, { findOne: async () => null, find: async () => [] } as any, null as any);
   const usersRepository: any = { find: jest.fn(async () => (opts.user ? [opts.user] : [])) };
   const userService: any = { findOne: jest.fn(async () => opts.user ?? null) };
   const asMongoPosts: any = { ...postsRepository, find: jest.fn(async () => []) };
@@ -102,5 +102,13 @@ describe('PublicService.getPost (W0)', () => {
   it('tác giả bị khóa: khách nhận 404', async () => {
     const locked = { ...baseUser, status: UserStatus.LOCKED };
     await expect(makeService({ post: post(), user: locked }).getPost(id, undefined)).rejects.toBeInstanceOf(NotFoundException);
+  });
+});
+
+describe('Bài chế độ bạn bè không lọt ra API công khai (G0)', () => {
+  const id = new ObjectId().toHexString();
+  it('khách nhận 404 với bài friends', async () => {
+    const post = { _id: new ObjectId(id), authorId: 7, content: 'Chỉ bạn bè', status: 'published', visibility: 'friends', reactions: [], createdAt: new Date() };
+    await expect(makeService({ post, user: baseUser }).getPost(id, undefined)).rejects.toBeInstanceOf(NotFoundException);
   });
 });
