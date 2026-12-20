@@ -50,6 +50,23 @@ export class User {
     @Column({ default: true })
     allowSearchIndexing: boolean;
 
+    /** Nhận câu hỏi ẩn danh trên trang cá nhân (G1). Mặc định tắt; chỉ có hiệu lực khi đủ 18 tuổi (profile-extras.ts). */
+    @Column({ default: false })
+    allowAnonymousQuestions: boolean;
+
+    @Column({ type: 'varchar', length: 160, nullable: true })
+    bio: string | null;
+
+    /** Tối đa 5 liên kết, lưu JSON dạng text. */
+    @Column({ type: 'simple-json', nullable: true })
+    profileLinks: Array<{ title: string; url: string }> | null;
+
+    @Column({ type: 'varchar', length: 20, nullable: true })
+    profileTheme: string | null;
+
+    @Column({ type: 'varchar', length: 80, nullable: true })
+    nowPlaying: string | null;
+
     @Column({ default: true })
     notificationMessages: boolean;
 

@@ -13,6 +13,7 @@ import { isAccountUsable, REVOKED_ACCOUNT_STATUSES } from '../../common/auth/acc
 import { UserStatus } from '../../common/enum/user-status.enum';
 import { extractHashtags, normalizeHashtag, postPathSegment, slugify } from '../../common/utils/slugify';
 import { isPublicVisibility, publicVisibilityFilter } from '../../common/social/visibility';
+import { publicProfileExtras } from '../user/profile-extras';
 
 /** Trường an toàn của tác giả: không bao giờ có email/SĐT/ngày sinh. */
 export type PublicAuthor = {
@@ -201,7 +202,8 @@ export class PublicService {
     };
   }
 
-  private async findVisibleUserByUsername(username: string) {
+  /** Tài khoản còn hoạt động theo username (dùng chung với hỏi ẩn danh); không có → 404. */
+  async findVisibleUserByUsername(username: string) {
     const user = await this.userService.findOneByUsername(String(username || '').replace(/^@+/, ''));
     if (!user || !isAccountUsable(user)) throw new NotFoundException('Không tìm thấy người dùng');
     return user;
@@ -212,7 +214,7 @@ export class PublicService {
   async getUserProfile(username: string) {
     const user = await this.findVisibleUserByUsername(username);
     const postCount = await asMongo(this.postsRepository).count(await this.publicFilter({ authorId: Number(user.userId) }));
-    return { user: { ...this.toPublicAuthor(user), postCount } };
+    return { user: { ...this.toPublicAuthor(user), ...publicProfileExtras(user), postCount } };
   }
 
   /** Tra username từ id (để web chuyển `/u/123` hoặc link cũ về `/@username`). */

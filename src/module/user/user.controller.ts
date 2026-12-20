@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Put, Query, UseGuards } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Get, Param, Put, Query, UseGuards } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { UserService } from "./user.service";
@@ -10,6 +10,8 @@ import { JwtAuthGuard } from "../../common/auth/jwt-auth.guard";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
 import { notifyWebRevalidate } from "../../common/utils/web-revalidate";
 import { isPresenceHidden, setPresenceHidden } from "../../common/socket/chat-socket";
+import { acceptsQuestions, askEligibility, parseProfileExtras, publicProfileExtras } from "./profile-extras";
+import { User } from "./user.entity";
 
 @Controller('social')
 export class UserController {
@@ -22,20 +24,33 @@ export class UserController {
         private readonly blockedUserRepo: Repository<BlockedUser>,
     ) { }
 
+    private toSettings(user: User | null) {
+        const { bio, nowPlaying, profileTheme, profileLinks } = publicProfileExtras(user);
+        return {
+            privacyLastSeen: Boolean(user?.privacyLastSeen),
+            privacyProfilePhoto: Boolean(user?.privacyProfilePhoto),
+            allowFriendRequests: Boolean(user?.allowFriendRequests),
+            notificationMessages: Boolean(user?.notificationMessages),
+            notificationCalls: Boolean(user?.notificationCalls),
+            allowSearchIndexing: user?.allowSearchIndexing !== false,
+            // Giá trị đang có hiệu lực (đã xét tuổi), không phải cờ thô trong DB.
+            allowAnonymousQuestions: acceptsQuestions(user),
+            /** ok | missing_dob | under_age — để client giải thích vì sao không bật được. */
+            anonymousQuestionsEligibility: askEligibility(user),
+            bio,
+            nowPlaying,
+            profileTheme,
+            profileLinks,
+            updatedAt: new Date(),
+        };
+    }
+
     @UseGuards(JwtAuthGuard)
     @Get('settings')
     async getSettings(@CurrentUser() user: any) {
         const profile = await this.userService.findOne(user.id);
         return {
-            settings: {
-                privacyLastSeen: Boolean(profile?.privacyLastSeen),
-                privacyProfilePhoto: Boolean(profile?.privacyProfilePhoto),
-                allowFriendRequests: Boolean(profile?.allowFriendRequests),
-                notificationMessages: Boolean(profile?.notificationMessages),
-                notificationCalls: Boolean(profile?.notificationCalls),
-                allowSearchIndexing: profile?.allowSearchIndexing !== false,
-                updatedAt: new Date(),
-            },
+            settings: this.toSettings(profile),
         };
     }
 
@@ -97,6 +112,7 @@ export class UserController {
             role: profile.role,
             isVerified: profile.isVerified,
             lastActiveAt: isPresenceHidden(profile.userId) && profile.userId !== Number(user.id) ? null : profile.lastActiveAt || null,
+            ...publicProfileExtras(profile),
         };
 
         if (targetId === currentId) {
@@ -181,6 +197,13 @@ export class UserController {
         if (!current) {
             return { message: 'Không tìm thấy tài khoản' };
         }
+        const extras = parseProfileExtras(body);
+        if (body?.allowAnonymousQuestions) {
+            const eligibility = askEligibility(current);
+            if (eligibility === 'missing_dob') throw new BadRequestException('Hãy cập nhật ngày sinh trong hồ sơ trước khi bật nhận câu hỏi ẩn danh');
+            if (eligibility === 'under_age') throw new BadRequestException('Bạn cần đủ 18 tuổi để nhận câu hỏi ẩn danh');
+        }
+        await this.userService.updateProfileExtras(user.id, extras);
         await this.userService.updateSettings(user.id, {
             privacyLastSeen: body?.privacyLastSeen,
             privacyProfilePhoto: body?.privacyProfilePhoto,
@@ -188,24 +211,17 @@ export class UserController {
             notificationMessages: body?.notificationMessages,
             notificationCalls: body?.notificationCalls,
             allowSearchIndexing: body?.allowSearchIndexing,
+            allowAnonymousQuestions: body?.allowAnonymousQuestions,
         });
 
         const updated = await this.userService.findOne(user.id);
         setPresenceHidden(Number(user.id), updated?.privacyLastSeen === false);
-        if (body?.allowSearchIndexing !== undefined || body?.privacyProfilePhoto !== undefined) {
+        if (body?.allowSearchIndexing !== undefined || body?.privacyProfilePhoto !== undefined || body?.allowAnonymousQuestions !== undefined || Object.keys(extras).length) {
             notifyWebRevalidate({ authorId: Number(user.id), username: updated?.username || null });
         }
         return {
             message: 'Cập nhật cài đặt thành công',
-            settings: {
-                privacyLastSeen: Boolean(updated?.privacyLastSeen),
-                privacyProfilePhoto: Boolean(updated?.privacyProfilePhoto),
-                allowFriendRequests: Boolean(updated?.allowFriendRequests),
-                notificationMessages: Boolean(updated?.notificationMessages),
-                notificationCalls: Boolean(updated?.notificationCalls),
-                allowSearchIndexing: updated?.allowSearchIndexing !== false,
-                updatedAt: new Date(),
-            },
+            settings: this.toSettings(updated),
         };
     }
 

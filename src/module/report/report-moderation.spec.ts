@@ -131,3 +131,56 @@ describe('Kiểm duyệt bài viết và chi tiết báo cáo (W7)', () => {
     expect(detail.target.author.id).toBe(10);
   });
 });
+
+describe('Kiểm duyệt câu hỏi ẩn danh (G1)', () => {
+  const id = '65f000000000000000000001';
+  function setup(status = 'answered') {
+    const users: Record<number, any> = {
+      2: { userId: 2, role: UserRole.MODERATOR, status: UserStatus.ACTIVE, displayName: 'Mod' },
+      10: { userId: 10, role: UserRole.USER, status: UserStatus.ACTIVE, displayName: 'Chủ', username: 'chu' },
+      11: { userId: 11, role: UserRole.USER, status: UserStatus.ACTIVE, displayName: 'Người gửi' },
+    };
+    const question: any = { _id: id, toUserId: 10, senderUserId: 11, senderKey: 'khoa', text: 'Xấu', status, answer: 'ok' };
+    const questionRepository: any = { findOne: jest.fn(async () => question), save: jest.fn(async (x: any) => x) };
+    const notificationRepository: any = { save: jest.fn(async (x: any) => ({ ...x, _id: 'n' })), create: (x: any) => x };
+    const service = new ReportService(
+      { findOne: async () => ({ reportId: 1, reportType: 'QUESTION', targetId: id, userId: 10 }) } as any,
+      { findOne: async ({ where }: any) => users[where.userId] || null, find: async () => [] } as any,
+      null as any,
+      null as any,
+      null as any,
+      null as any,
+      notificationRepository,
+      null as any,
+      { getAdminSettings: async () => ({ settings: { logging: false } }) } as any,
+      undefined,
+      questionRepository,
+    );
+    return { service, question, notificationRepository };
+  }
+
+  it('kiểm duyệt viên thấy người gửi để xử lý, nhưng không thấy khóa thiết bị', async () => {
+    const { report } = (await setup().service.getReport(moderator, 1)) as any;
+    expect(report.target.author.id).toBe(11);
+    expect(report.target.recipient.username).toBe('chu');
+    expect(JSON.stringify(report)).not.toContain('khoa');
+  });
+
+  it('kiểm duyệt viên là chính người nhận → không xem được ai đã hỏi', async () => {
+    const { report } = (await setup().service.getReport({ id: 10, role: 'MODERATOR', permissions: [] }, 1)) as any;
+    expect(report.target.exists).toBe(true);
+    expect(report.target.author).toBeUndefined();
+    expect(JSON.stringify(report)).not.toContain('Người gửi');
+  });
+
+  it('gỡ câu hỏi: khóa khôi phục, báo chủ nếu đang công khai; người thường bị chặn', async () => {
+    const ctx = setup();
+    await ctx.service.moderateQuestion(moderator, id, { status: 'deleted', resolutionNote: 'Vi phạm' });
+    expect(ctx.question).toMatchObject({ status: 'deleted', moderatedByStaff: true });
+    expect(ctx.notificationRepository.save).toHaveBeenCalledWith(expect.objectContaining({ userId: 10 }));
+    await expect(ctx.service.moderateQuestion({ id: 11, role: 'USER' }, id, {})).rejects.toBeInstanceOf(ForbiddenException);
+    const pending = setup('pending');
+    await pending.service.moderateQuestion(moderator, id, {});
+    expect(pending.notificationRepository.save).not.toHaveBeenCalled();
+  });
+});

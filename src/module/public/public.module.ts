@@ -18,5 +18,6 @@ import { SeoBackfill } from './seo-backfill';
   ],
   controllers: [PublicController],
   providers: [PublicService, SeoBackfill],
+  exports: [PublicService],
 })
 export class PublicModule {}

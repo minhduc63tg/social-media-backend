@@ -39,6 +39,13 @@ export class ReportController {
 	}
 
 	@UseGuards(RolesGuard)
+	@Roles('ADMIN', 'MODERATOR')
+	@Patch('moderation/questions/:id')
+	moderateQuestion(@CurrentUser() user: any, @Param('id') id: string, @Body() body: any) {
+		return this.reportService.moderateQuestion(user, id, body);
+	}
+
+	@UseGuards(RolesGuard)
 	@Roles('ADMIN')
 	@Get('admin/stats')
 	getAdminStats(@CurrentUser() user: any) {

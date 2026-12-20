@@ -38,6 +38,9 @@ import { SystemSetting } from './module/system-setting/system-setting.entity';
 import { RefreshToken } from './module/auth/refresh-token.entity';
 import { PushToken } from './module/push/push-token.entity';
 import { PushModule } from './module/push/push.module';
+import { AskModule } from './module/ask/ask.module';
+import { AnonQuestion } from './module/ask/anon-question.entity';
+import { AskBlock } from './module/ask/ask-block.entity';
 import * as fs from 'fs';
 
 function buildMariaUrl(): string {
@@ -130,7 +133,7 @@ function buildMariaSsl() {
       type: 'mongodb',
       url: buildMongoUrl(),
       synchronize: shouldSynchronizeSchema(),
-      entities: [Comment, Conversation, Message, Notification, Post, AiMessage, CallLog],
+      entities: [Comment, Conversation, Message, Notification, Post, AiMessage, CallLog, AnonQuestion, AskBlock],
     }),
     AuthModule,
     CommentModule,
@@ -146,6 +149,7 @@ function buildMariaSsl() {
     SystemSettingModule,
     PublicModule,
     PushModule,
+    AskModule,
   ],
   controllers: [AppController],
   providers: [AppService, DevAdminSeed, MongoIndexes, RateLimitService, { provide: APP_INTERCEPTOR, useClass: RateLimitInterceptor }],

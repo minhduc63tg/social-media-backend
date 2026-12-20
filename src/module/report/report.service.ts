@@ -20,6 +20,7 @@ import { assertPasswordPolicy } from "../../common/auth/password-policy";
 import { Message } from "../message/message.entity";
 import { notifyWebRevalidate } from "../../common/utils/web-revalidate";
 import { PushService } from "../push/push.service";
+import { AnonQuestion } from "../ask/anon-question.entity";
 
 const MODERATION_POST_STATUSES = new Set(["published", "hidden", "deleted"]);
 
@@ -93,6 +94,8 @@ export class ReportService {
 		private readonly messageRepository: Repository<Message>,
 		private readonly systemSettingService: SystemSettingService,
 		private readonly pushService?: PushService,
+		@InjectRepository(AnonQuestion, 'mongodb')
+		private readonly questionRepository?: Repository<AnonQuestion>,
 	) {}
 
 	private async notifyModerationAction(userId: number, title: string, body: string, meta: any = {}) {
@@ -159,10 +162,10 @@ export class ReportService {
 	}
 
 	/**
-	 * Đối tượng bị báo cáo (bài viết / bình luận / tin nhắn / người dùng) kèm tác giả,
+	 * Đối tượng bị báo cáo (bài viết / bình luận / tin nhắn / câu hỏi ẩn danh / người dùng) kèm tác giả,
 	 * để kiểm duyệt viên xem và xử lý ngay người vi phạm. Không trả email/SĐT.
 	 */
-	private async loadReportTarget(reportType: string, targetId: string) {
+	private async loadReportTarget(reportType: string, targetId: string, viewerId = 0) {
 		const type = String(reportType || '').toUpperCase();
 		const id = String(targetId || '');
 		const base = { type: type.toLowerCase(), id, exists: false } as any;
@@ -185,6 +188,22 @@ export class ReportService {
 				if (message) {
 					Object.assign(base, { exists: true, content: message.isRecalled ? '(đã thu hồi)' : message.text || '', mediaUrl: message.isRecalled ? null : message.mediaUrl || null, status: message.isRecalled ? 'recalled' : 'visible', createdAt: message.createdAt });
 					authorId = Number(message.senderId || 0);
+				}
+			} else if (type === 'QUESTION' && ObjectId.isValid(id)) {
+				const question: any = await this.questionRepository?.findOne({ where: { _id: new ObjectId(id) as any } as any });
+				if (question) {
+					const owner = await this.userRepository.findOne({ where: { userId: Number(question.toUserId) } });
+					Object.assign(base, {
+						exists: true,
+						content: question.text || '',
+						answer: question.answer || null,
+						status: question.status,
+						createdAt: question.createdAt,
+						recipient: owner ? { id: owner.userId, username: owner.username || null, fullName: owner.displayName } : null,
+					});
+					// Người gửi (nếu đã đăng nhập) chỉ lộ cho kiểm duyệt viên. Kiểm duyệt viên là CHÍNH người nhận
+					// thì không được xem, nếu không họ có thể tự báo cáo để lật danh tính người hỏi mình.
+					if (viewerId !== Number(question.toUserId)) authorId = Number(question.senderUserId || 0);
 				}
 			} else if (type === 'USER' && /^\d+$/.test(id)) {
 				authorId = Number(id);
@@ -360,7 +379,7 @@ export class ReportService {
 		const report = await this.reportRepository.findOne({ where: { reportId } });
 		if (!report) throw new NotFoundException('Không tìm thấy báo cáo');
 		const [enriched] = await this.enrichReports([report]);
-		const target = await this.loadReportTarget(String(report.reportType || ''), String(report.targetId || ''));
+		const target = await this.loadReportTarget(String(report.reportType || ''), String(report.targetId || ''), Number(actor?.id || 0));
 		// targetContent giữ cho client cũ (mobile).
 		return { report: { ...enriched, target, targetContent: target.content ?? null } };
 	}
@@ -449,6 +468,39 @@ export class ReportService {
 		await this.audit(actor, 'Kiểm duyệt bài viết', 'POST', postId, body?.resolutionNote || `Trạng thái: ${(post as any).status}`);
 
 		return { message: 'Đã cập nhật trạng thái bài viết', post };
+	}
+
+	/** Gỡ (deleted) hoặc ẩn (hidden) một câu hỏi ẩn danh; chủ hộp thư không tự khôi phục được. */
+	async moderateQuestion(actor: any, questionId: string, body: any) {
+		this.assertStaff(actor);
+		this.assertPermission(actor, 'manage_comments');
+		const status = String(body?.status || 'hidden').toLowerCase();
+		if (status !== 'hidden' && status !== 'deleted') throw new BadRequestException('Trạng thái câu hỏi không hợp lệ');
+		const question = ObjectId.isValid(questionId)
+			? await this.questionRepository?.findOne({ where: { _id: new ObjectId(questionId) as any } as any })
+			: null;
+		if (!question) throw new NotFoundException('Không tìm thấy câu hỏi');
+
+		const wasPublic = question.status === 'answered';
+		question.status = status;
+		question.moderatedByStaff = true;
+		question.updatedAt = new Date();
+		await this.questionRepository!.save(question);
+
+		if (wasPublic) {
+			const ownerId = Number(question.toUserId);
+			const owner = await this.userRepository.findOne({ where: { userId: ownerId } });
+			notifyWebRevalidate({ questionId, authorId: ownerId, username: owner?.username || null });
+			const reason = body?.resolutionNote || body?.reason;
+			await this.notifyModerationAction(
+				ownerId,
+				'Một câu trả lời của bạn đã bị gỡ',
+				reason ? `Lý do: ${String(reason).slice(0, 200)}` : 'Nội dung vi phạm tiêu chuẩn cộng đồng.',
+				{ action: `question_${status}`, questionId },
+			);
+		}
+		await this.audit(actor, 'Kiểm duyệt câu hỏi ẩn danh', 'QUESTION', questionId, body?.resolutionNote || `Trạng thái: ${status}`);
+		return { message: 'Đã cập nhật câu hỏi', status };
 	}
 
 	async getAdminStats(actor: any) {

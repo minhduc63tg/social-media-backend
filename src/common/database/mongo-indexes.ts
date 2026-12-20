@@ -9,6 +9,8 @@ import { CallLog } from '../../module/call/call-log.entity';
 import { Comment } from '../../module/comment/comment.entity';
 import { Post } from '../../module/post/post.entity';
 import { AiMessage } from '../../module/ai/ai-message.entity';
+import { AnonQuestion } from '../../module/ask/anon-question.entity';
+import { AskBlock } from '../../module/ask/ask-block.entity';
 
 /** Index cho các truy vấn thường dùng; createIndexes bỏ qua index đã tồn tại nên chạy lại an toàn. */
 const INDEXES: Array<[EntityTarget<ObjectLiteral>, IndexDescription[]]> = [
@@ -31,6 +33,15 @@ const INDEXES: Array<[EntityTarget<ObjectLiteral>, IndexDescription[]]> = [
     { key: { hashtags: 1, createdAt: -1 }, name: 'hashtags_createdAt' },
   ]],
   [AiMessage, [{ key: { userId: 1, createdAt: -1 }, name: 'user_createdAt' }]],
+  [AnonQuestion, [
+    { key: { toUserId: 1, status: 1, createdAt: -1 }, name: 'owner_status_createdAt' },
+    { key: { toUserId: 1, status: 1, answeredAt: -1 }, name: 'owner_status_answeredAt' },
+    // Đếm cho giới hạn tần suất (mỗi người gửi/giờ, mỗi người nhận/ngày).
+    { key: { toUserId: 1, createdAt: -1 }, name: 'owner_createdAt' },
+    { key: { senderKey: 1, createdAt: -1 }, name: 'sender_createdAt' },
+    { key: { senderUserId: 1, createdAt: -1 }, name: 'senderUser_createdAt' },
+  ]],
+  [AskBlock, [{ key: { ownerId: 1, createdAt: -1 }, name: 'owner_createdAt' }]],
 ];
 
 @Injectable()

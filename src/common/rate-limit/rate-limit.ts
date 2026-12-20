@@ -57,11 +57,15 @@ export class RateLimitService {
   }
 }
 
-/** IP của client: lấy địa chỉ đầu trong X-Forwarded-For (web BFF chuyển tiếp), rồi băm HMAC. */
-export function clientIpKey(request: any): string {
+/** IP của client: địa chỉ đầu trong X-Forwarded-For (web BFF chuyển tiếp). Chỉ dùng để băm, không lưu/ghi log. */
+export function clientIp(request: any): string {
   const forwarded = String(request?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
-  const ip = forwarded || String(request?.ip || request?.socket?.remoteAddress || 'unknown');
-  return createHmac('sha256', getAccessTokenSecret()).update(`ip:${ip}`).digest('hex').slice(0, 32);
+  return forwarded || String(request?.ip || request?.socket?.remoteAddress || 'unknown');
+}
+
+/** IP đã băm HMAC, dùng làm khóa giới hạn tần suất. */
+export function clientIpKey(request: any): string {
+  return createHmac('sha256', getAccessTokenSecret()).update(`ip:${clientIp(request)}`).digest('hex').slice(0, 32);
 }
 
 export function rateLimitKey(rule: RateLimitRule, request: any): string {

@@ -6,7 +6,7 @@ const logger = new Logger('WebRevalidate');
  * Báo cho web (Next.js) làm mới trang ISR ngay khi bài viết/hồ sơ đổi, thay vì chờ hết 60s.
  * Chỉ chạy khi có `WEB_URL` và `REVALIDATE_SECRET`; lỗi mạng không ảnh hưởng request chính.
  */
-export function notifyWebRevalidate(payload: { postId?: string; authorId?: number; username?: string | null }) {
+export function notifyWebRevalidate(payload: { postId?: string; questionId?: string; authorId?: number; username?: string | null }) {
   const webUrl = String(process.env.WEB_URL || '').trim().replace(/\/+$/, '');
   const secret = String(process.env.REVALIDATE_SECRET || '').trim();
   if (!webUrl || !secret) return;

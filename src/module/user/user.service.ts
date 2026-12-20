@@ -14,6 +14,7 @@ import {
     normalizeUsernameInput,
     usernameBaseFrom,
 } from "../../common/utils/slugify";
+import { ageFrom, ASK_MIN_AGE, type ProfileExtrasInput } from "./profile-extras";
 
 @Injectable()
 export class UserService {
@@ -174,7 +175,7 @@ export class UserService {
     async updateSettings(
         userId: number,
         payload: Partial<
-            Pick<User, 'privacyLastSeen' | 'privacyProfilePhoto' | 'allowFriendRequests' | 'notificationMessages' | 'notificationCalls' | 'allowSearchIndexing'>
+            Pick<User, 'privacyLastSeen' | 'privacyProfilePhoto' | 'allowFriendRequests' | 'notificationMessages' | 'notificationCalls' | 'allowSearchIndexing' | 'allowAnonymousQuestions'>
         >,
     ): Promise<User | null> {
         const next: any = {};
@@ -189,6 +190,11 @@ export class UserService {
         }
 
         return this.findOne(userId);
+    }
+
+    /** Lưu phần link-in-bio đã qua parseProfileExtras. */
+    async updateProfileExtras(userId: number, extras: ProfileExtrasInput): Promise<void> {
+        if (Object.keys(extras).length) await this.usersRepository.update({ userId }, extras as any);
     }
 
     /** User đã tắt "Hiện trạng thái hoạt động" (nạp vào bộ nhớ khi khởi động). */
@@ -265,6 +271,8 @@ export class UserService {
             phone: registerDto.phone,
             avatarUrl: registerDto.avatarUrl || '',
             isVerified: options?.isVerified ?? true,
+            // Dưới 18 tuổi: mặc định không cho công cụ tìm kiếm hiển thị hồ sơ.
+            allowSearchIndexing: (ageFrom(registerDto.dateOfBirth) ?? ASK_MIN_AGE) >= ASK_MIN_AGE,
             refreshToken: null,
             role: UserRole.USER,
             status: UserStatus.ACTIVE,
